@@ -17,6 +17,7 @@ const today = () => { const date = new Date(); return `${date.getFullYear()}-${S
 function kindFromLabel(label: string): ProductKind | undefined {
   if (/^\s*pallets?\b/i.test(label)) return "Pallet";
   if (/^\s*bins?\b/i.test(label)) return "Bin";
+  if (/^\s*parrillas?\b/i.test(label)) return "Piso";
   return undefined;
 }
 

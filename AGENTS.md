@@ -43,6 +43,7 @@ Estas reglas se aplican a todas las pantallas del dashboard y deben verificarse 
 - Evitar rótulos superiores de adorno, también llamados eyebrow, y subtítulos que repitan el encabezado. El título y los datos deben dar contexto por sí mismos.
 - No usar flechas decorativas al final de botones, enlaces, indicadores o filas. Conservar las flechas que son controles funcionales de calendario, filtros, reordenamiento o navegación entre pasos, siempre con un nombre accesible.
 - Animar solo para dar respuesta a una acción o explicar la entrada y salida de un diálogo o menú. Usar transiciones breves de opacidad y transformación, sin mover datos que la persona está leyendo.
+- Excepción en Inicio: al entrar, los indicadores cuentan hasta su valor y los gráficos se dibujan una sola vez en menos de un segundo; indicadores, barras, anillo y filas responden al puntero. Sin animaciones en bucle y sin reiniciar el trazado si los datos no cambian. La cuenta vive en `app/motion.ts`.
 - Respetar `prefers-reduced-motion` y mantener el estado final legible cuando la animación no se ejecuta.
 
 ## Diseño de cuadros y tablas
@@ -58,6 +59,10 @@ Estas reglas se aplican a todas las pantallas del dashboard y deben verificarse 
 ## Nomenclatura
 
 - Para el atributo de tratamiento de un producto, usar siempre «Con HT» o «Sin HT». En el seguimiento del proceso, usar «HT» y «Pendiente de HT». No presentar «marcado» como sinónimo de HT en textos visibles, aunque los registros históricos o identificadores internos conserven ese nombre.
+
+## Campos por tipo de producto
+
+Cada tipo muestra y guarda únicamente los niveles de su hoja en la planilla PRODUCTOS. El pallet usa todos. El bin no lleva corte de esquina. La parrilla (tipo interno `Piso`) lleva medida, corte de esquina, terminación y tratamiento. La regla vive en `levelAppliesToKind` (`app/classification.ts`) y la respetan el formulario y la API. El tamaño logístico se puede indicar en los tres tipos.
 
 ## Compatibilidad entre productor y producto
 

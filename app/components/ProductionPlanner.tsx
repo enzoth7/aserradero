@@ -199,6 +199,7 @@ function lineProductKind(line: OrderLine, products: Product[]) {
   if (catalogKind) return catalogKind;
   if (/^\s*pallets?\b/i.test(line.product)) return "Pallet";
   if (/^\s*bins?\b/i.test(line.product)) return "Bin";
+  if (/^\s*parrillas?\b/i.test(line.product)) return "Piso";
   return undefined;
 }
 

@@ -468,7 +468,7 @@ function ProductsView({ products, levels, logisticsClasses, sizeError, onEdit, o
     const classification = classifyPallet(product, logisticsClasses[product.id]);
     if (classification === "small") return "Chico";
     if (classification === "large") return "Grande";
-    return product.kind === "Pallet" ? "Sin clasificar" : "No aplica";
+    return product.kind === "Pallet" ? "Sin clasificar" : "Sin definir";
   }, [logisticsClasses, sizeError]);
   // Cada relación producto/cliente corresponde a una fila del árbol; una ficha puede ser compartida.
   const catalogRows = useMemo(() => catalog.flatMap((product) =>
@@ -481,7 +481,7 @@ function ProductsView({ products, levels, logisticsClasses, sizeError, onEdit, o
   const filterOptions = useMemo(() => Object.fromEntries(columns.map((level) => [level.id, [...new Set(catalog.map((product) => levelValue(product, level.id)).filter(Boolean))].sort((a, b) => a.localeCompare(b, "es", { numeric: true }))])) as Record<string, string[]>, [columns, catalog]);
   const codeOptions = useMemo(() => [...new Set(catalog.map((product) => product.code).filter((value): value is string => Boolean(value)))].sort((a, b) => a.localeCompare(b, "es", { numeric: true })).map((value) => ({ value, label: value })), [catalog]);
   const typeOptions = useMemo(() => [...new Set(catalog.map((product) => product.kind))].map((value) => ({ value, label: productTypeLabel(value) })), [catalog]);
-  const sizeOptions = ["Chico", "Grande", "Sin clasificar", "No aplica"].map((value) => ({ value, label: value }));
+  const sizeOptions = ["Chico", "Grande", "Sin clasificar", "Sin definir"].map((value) => ({ value, label: value }));
   const clientOptions = useMemo(() => [...new Set(catalogRows.map((row) => row.clientName || "Sin identificar"))].sort((a, b) => a.localeCompare(b, "es")).map((value) => ({ value, label: value })), [catalogRows]);
   const activeFilters = Object.values(filters).filter(Boolean).length + (productKind ? 1 : 0) + (productQuery.trim() ? 1 : 0);
   const visibleProducts = useMemo(() => {
@@ -609,16 +609,16 @@ function ProductFormModal({ product, products, levels, clients, palletClass = "a
   return (
     <ModalShell title={product ? "Producto" : "Nuevo producto"} description={product ? `${product.code ?? "Sin código"}: ${productDisplayName(product)}` : undefined} className="edit-product-modal product-sheet" onClose={onClose} dirty={dirty && !saving}>
       <form onSubmit={save}>
-        <ProductDraftFields draft={draft} setDraft={setDraft} levels={levels} />
-        {product?.kind === "Pallet" && <fieldset className="sheet-group field-wide"><legend>Logística</legend>
+        <ProductDraftFields draft={draft} setDraft={setDraft} levels={levels} products={products} />
+        <fieldset className="sheet-group field-wide"><legend>Logística</legend>
           <label className="option-field"><span>Tamaño logístico</span><select value={palletClassDraft} onChange={(event) => { setPalletClassEdit(event.target.value as PalletClass | "auto"); setDirty(true); }} disabled={!classesReady}>
-            <option value="auto">Automático según superficie</option>
+            <option value="auto">{draft.kind === "Pallet" ? "Automático según superficie" : "Sin definir"}</option>
             <option value="small">Chico</option>
             <option value="large">Grande</option>
-            <option value="unclassified">Sin clasificar</option>
+            {(draft.kind === "Pallet" || palletClassDraft === "unclassified") && <option value="unclassified">Sin clasificar</option>}
           </select></label>
-          <small className="field-help">Automático: hasta 1,20 m² es chico; más de 1,20 m² es grande.</small>
-        </fieldset>}
+          {draft.kind === "Pallet" && <small className="field-help">Automático: hasta 1,20 m² es chico; más de 1,20 m² es grande.</small>}
+        </fieldset>
         <fieldset className="sheet-group field-wide"><legend>Clientes</legend>
           <ClientPicker clients={clients} selected={clientIds} onChange={(next) => { setClientIds(next); setDirty(true); }} />
           <small className="field-help">Quedan habilitados para tomar pedidos de este producto.</small>
@@ -1628,19 +1628,22 @@ export default function Dashboard({ initialData, initialSection = "inicio", init
   };
 
   const saveProduct = async (id: string | undefined, changes: ProductChanges, palletClass: PalletClass | "auto") => {
-    const classChanged = Boolean(id && logisticsClasses && palletClass !== (logisticsClasses[id] ?? "auto"));
+    const classChanged = id ? Boolean(logisticsClasses && palletClass !== (logisticsClasses[id] ?? "auto")) : palletClass !== "auto";
     const response = await fetch(id ? `/api/products/${id}` : "/api/products", { method: id ? "PATCH" : "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(changes) });
     const payload = (await response.json()) as { product?: Product; error?: string };
     if (!response.ok || !payload.product) throw new Error(payload.error ?? "No se pudo guardar el producto.");
     setProductRows((current) => [...current.filter((product) => product.id !== payload.product!.id), payload.product!].sort(compareProductsByCode));
-    if (id && classChanged) {
-      const classResponse = await fetch("/api/logistics/config", { method: "PUT", headers: { "content-type": "application/json" }, body: JSON.stringify({ kind: "class", productId: id, palletClass }) });
+    if (classChanged) {
+      const productId = payload.product.id;
+      const classResponse = await fetch("/api/logistics/config", { method: "PUT", headers: { "content-type": "application/json" }, body: JSON.stringify({ kind: "class", productId, palletClass }) });
       const classResult = await classResponse.json() as { error?: string };
+      // En el alta el producto ya existe: reintentar el formulario lo duplicaría.
+      if (!classResponse.ok && !id) { setToast("El producto se agregó, pero el tamaño logístico no. Editalo para volver a indicarlo."); void refreshLevels(); return; }
       if (!classResponse.ok) throw new Error(`El producto se guardó, pero el tamaño logístico no: ${classResult.error ?? "Intentá de nuevo."}`);
       setLogisticsClasses((current) => {
         const next = { ...current };
-        if (palletClass === "auto") delete next[id];
-        else next[id] = palletClass;
+        if (palletClass === "auto") delete next[productId];
+        else next[productId] = palletClass;
         return next;
       });
     }

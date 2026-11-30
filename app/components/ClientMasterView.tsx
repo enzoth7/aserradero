@@ -176,7 +176,7 @@ function AddClientProductDialog({ products, levels, assignedProductIds, clientId
       <FieldError id="add-client-product-error">{error}</FieldError>
       <div className="modal-actions"><button type="button" className="secondary-button" onClick={onClose}>Cancelar</button><AsyncButton type="button" className="primary-button" loading={saving} loadingLabel="Agregando…" disabled={!selected.length} onClick={() => void addExisting()}><Plus size={16} />{selected.length > 1 ? `Agregar ${selected.length} productos` : "Agregar producto"}</AsyncButton></div>
     </div> : <form className="sheet-form" onSubmit={createNew}>
-      <ProductDraftFields draft={draft} setDraft={setDraft} levels={levels} />
+      <ProductDraftFields draft={draft} setDraft={setDraft} levels={levels} products={products} />
       <FieldError id="create-client-product-error">{error}</FieldError>
       <div className="modal-actions"><button type="button" className="secondary-button" onClick={onClose}>Cancelar</button><AsyncButton type="submit" className="primary-button" loading={saving} loadingLabel="Creando…"><Plus size={16} />Crear y asociar</AsyncButton></div>
     </form>}

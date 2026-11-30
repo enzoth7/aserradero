@@ -4,7 +4,8 @@ import { getOrderOperationalStatus, getOrderPlannedDate, isOrderClosed, orderOpe
 import { orderNeedsDrying } from "./PhaseViews";
 import { scopeStockInventory, type StockSummaryRow } from "../stock";
 import { AppLink } from "../navigation-client";
-import type { OrderStatusChartPoint, StockChartPoint } from "./HomeCharts";
+import type { DeliveryChartPoint, OrderStatusChartPoint, StockChartPoint } from "./HomeCharts";
+import { useCountUp } from "../motion";
 
 const DeliveryLineChart = lazy(() => import("./HomeCharts").then((module) => ({ default: module.DeliveryLineChart })));
 const StockBarsChart = lazy(() => import("./HomeCharts").then((module) => ({ default: module.StockBarsChart })));
@@ -17,6 +18,12 @@ const orderStatusColors: Record<Exclude<OrderOperationalStatus, "delivered" | "c
   ht_confirmed: "#1D6FD1",
   shipped: "#2A9D5C",
 };
+
+const stageGroups: Array<{ statuses: OrderOperationalStatus[]; color: string }> = [
+  { statuses: ["planned"], color: orderStatusColors.planned },
+  { statuses: ["produced", "ht_planning", "ht_confirmed"], color: orderStatusColors.produced },
+  { statuses: ["shipped"], color: orderStatusColors.shipped },
+];
 
 type StockState = { status: "loading" | "ready" | "error"; rows: StockSummaryRow[] };
 type OrderAttention = { order: OperationOrder; issues: string[]; priority: number; date: string };
@@ -31,6 +38,13 @@ function dateKeyInUruguay(date: Date) {
 function dateLabel(value: string) { return dateFormat.format(new Date(`${value}T12:00:00-03:00`)); }
 function orderDeliveryDate(order: OperationOrder) {
   return (order.shipments ?? []).filter((shipment) => !["delivered", "cancelled"].includes(shipment.status)).map((shipment) => shipment.plannedDate).sort()[0] ?? getOrderPlannedDate(order);
+}
+
+function HomeMetric({ label, value, tone, href }: { label: string; value: number; tone: string; href: string }) {
+  const shown = useCountUp(value);
+  return <AppLink className="home-metric" data-kpi={tone} href={href} aria-label={`${label}: ${number.format(value)}`}>
+    <strong>{number.format(shown)}</strong><div className="home-metric-label">{label}</div>
+  </AppLink>;
 }
 
 export default function OperationHome({ orders, treatmentProductIds, onOpenOrder, onNewOrder }: { orders: OperationOrder[]; treatmentProductIds: Set<string>; onOpenOrder: (id: string) => void; onNewOrder: () => void }) {
@@ -74,31 +88,29 @@ export default function OperationHome({ orders, treatmentProductIds, onOpenOrder
   const upcoming = active.filter((order) => { const date = orderDeliveryDate(order); return date >= today && date <= lastDay; })
     .sort((a, b) => orderDeliveryDate(a).localeCompare(orderDeliveryDate(b)) || a.client.localeCompare(b.client, "es"))
     .slice(0, 6);
-  const deliveriesByDate = new Map<string, number>();
-  for (const order of active) {
-    const date = orderDeliveryDate(order);
-    if (date >= today && date <= lastDay) deliveriesByDate.set(date, (deliveriesByDate.get(date) ?? 0) + 1);
-  }
-  const deliveryChart = Array.from({ length: 7 }, (_, index) => {
-    const day = new Date(`${today}T12:00:00-03:00`);
-    day.setUTCDate(day.getUTCDate() + index);
-    const date = dateKeyInUruguay(day);
-    return { date, label: `${day.getUTCDate()}/${day.getUTCMonth() + 1}`, count: deliveriesByDate.get(date) ?? 0 };
-  });
-  const stockChart: StockChartPoint[] = [
+  // Datos estables entre renders: los gráficos sólo se animan cuando cambian de verdad.
+  const deliveryChart = useMemo((): DeliveryChartPoint[] => {
+    const deliveriesByDate = new Map<string, number>();
+    for (const order of active) {
+      const date = orderDeliveryDate(order);
+      deliveriesByDate.set(date, (deliveriesByDate.get(date) ?? 0) + 1);
+    }
+    return Array.from({ length: 7 }, (_, index) => {
+      const day = new Date(`${today}T12:00:00-03:00`);
+      day.setUTCDate(day.getUTCDate() + index);
+      const date = dateKeyInUruguay(day);
+      return { date, label: `${day.getUTCDate()}/${day.getUTCMonth() + 1}`, count: deliveriesByDate.get(date) ?? 0 };
+    });
+  }, [active, today]);
+  const stockChart = useMemo((): StockChartPoint[] => [
     { label: "Pendiente de HT", count: stock.rows.reduce((total, row) => total + (row.pending || 0), 0), color: "#B58900" },
     { label: "Listo", count: stock.rows.reduce((total, row) => total + (row.ready || 0), 0), color: "#41515E" },
     { label: "Reservado", count: stock.rows.reduce((total, row) => total + (row.reserved || 0), 0), color: "#3E6E9A" },
     { label: "Disponible", count: stock.rows.reduce((total, row) => total + (row.available || 0), 0), color: "#277448" },
-  ];
-  const stageGroups: Array<{ statuses: OrderOperationalStatus[]; color: string }> = [
-    { statuses: ["planned"], color: orderStatusColors.planned },
-    { statuses: ["produced", "ht_planning", "ht_confirmed"], color: orderStatusColors.produced },
-    { statuses: ["shipped"], color: orderStatusColors.shipped },
-  ];
-  const orderStatusChart: OrderStatusChartPoint[] = stageGroups
+  ], [stock.rows]);
+  const orderStatusChart = useMemo((): OrderStatusChartPoint[] => stageGroups
     .map(({ statuses, color }) => ({ label: orderOperationalStatusLabels[statuses[0]], count: active.filter((order) => statuses.includes(getOrderOperationalStatus(order))).length, color }))
-    .filter(({ count }) => count > 0);
+    .filter(({ count }) => count > 0), [active]);
 
   return <div className="home-page">
     <header className="home-heading">
@@ -112,9 +124,7 @@ export default function OperationHome({ orders, treatmentProductIds, onOpenOrder
         { label: "Entregas vencidas", value: late.length, tone: "overdue-deliveries", href: "/calendario" },
         { label: "Sin producción", value: missingProduction.length, tone: "missing-production", href: "/produccion" },
         { label: "Sin transporte", value: missingTransport.length, tone: "missing-transport", href: "/viajes" },
-      ].map(({ label, value, tone, href }) => <AppLink className="home-metric" data-kpi={tone} key={label} href={href}>
-        <strong>{number.format(value)}</strong><div className="home-metric-label">{label}</div>
-      </AppLink>)}
+      ].map((metric) => <HomeMetric key={metric.label} {...metric} />)}
     </section>
 
     <div className="home-charts">

@@ -42,7 +42,7 @@ import type {
   ProductionResource,
   ProductionResourceType,
 } from "../production-capacity";
-import { MEASURE_LEVEL, TREATMENT_LEVEL, applyLevelRules, buildProductName, canonicalProductName, cleanAttributes, cleanOptions, defaultProductLevels, levelSlug, levelValue, productHeatTreatmentLabel, productKey, requiresHeatTreatment, type ProductAttributes, type ProductLevel } from "../classification";
+import { MEASURE_LEVEL, TREATMENT_LEVEL, applyLevelRules, kindNames, levelAppliesToKind, buildProductName, canonicalProductName, cleanAttributes, cleanOptions, defaultProductLevels, levelSlug, levelValue, productHeatTreatmentLabel, productKey, requiresHeatTreatment, type ProductAttributes, type ProductLevel } from "../classification";
 import { createPrivateAssetUrl, deletePrivateAsset, supabaseRequest, supabaseServerRequest, uploadPrivateAsset } from "../lib/supabase";
 import {
   allowedAssetTypes,
@@ -969,12 +969,14 @@ async function rememberLevelOptions(measure: string | undefined, attributes: Pro
   if (changed) await persistProductLevels(next).catch(() => undefined);
 }
 
-/** Valores por nivel listos para guardar: sólo niveles que existen y Exportación ⇒ Con HT. */
-function resolveAttributes(input: { attributes?: ProductAttributes; requiresTreatment?: boolean }, levels: ProductLevel[]) {
+/** Valores por nivel listos para guardar: sólo niveles que existen y corresponden al tipo. */
+function resolveAttributes(input: { kind: ProductKind; attributes?: ProductAttributes; requiresTreatment?: boolean }, levels: ProductLevel[]) {
   const attributes = cleanAttributes(input.attributes);
   const known = new Set(levels.map((level) => level.id));
   const unknown = Object.keys(attributes).find((key) => key === MEASURE_LEVEL || !known.has(key));
   if (unknown) throw new Error(`El nivel «${unknown}» no existe.`);
+  const foreign = levels.find((level) => attributes[level.id] && !levelAppliesToKind(level.id, input.kind));
+  if (foreign) throw new Error(`El nivel «${foreign.label}» no corresponde a ${kindNames[input.kind]}.`);
   if (!attributes[TREATMENT_LEVEL] && typeof input.requiresTreatment === "boolean") {
     attributes[TREATMENT_LEVEL] = input.requiresTreatment ? "Con HT" : "Sin HT";
   }

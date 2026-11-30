@@ -6,9 +6,12 @@ import {
   TREATMENT_LEVEL,
   LOGO_LEVEL,
   applyLevelRules,
+  attributesForKind,
   buildProductName,
   cleanAttributes,
   kindOptions,
+  levelAppliesToKind,
+  levelOptionsForKind,
   productKey,
   requiresHeatTreatment,
   suggestNextCode,
@@ -36,7 +39,7 @@ export type ProductDraft = {
 
 export function draftFromProduct(product: Product | undefined, products: Product[], levels: ProductLevel[]): ProductDraft {
   if (!product) {
-    return { kind: "Pallet", measure: "", lengthCm: "", widthCm: "", heightCm: "10", attributes: {}, code: suggestNextCode(products), stockName: "", commercialActive: false, nameTouched: false };
+    return { kind: "Pallet", measure: "", lengthCm: "", widthCm: "", heightCm: "10", attributes: {}, code: suggestNextCode(products, "Pallet"), stockName: "", commercialActive: false, nameTouched: false };
   }
   const dimensions = palletDimensionsCm(product.measure);
   const draft: ProductDraft = {
@@ -57,7 +60,8 @@ export function draftFromProduct(product: Product | undefined, products: Product
 }
 
 function toProductShape(draft: ProductDraft) {
-  const attributes = applyLevelRules(cleanAttributes(draft.attributes));
+  // Lo cargado en niveles que el tipo no usa no se guarda.
+  const attributes = attributesForKind(applyLevelRules(cleanAttributes(draft.attributes)), draft.kind);
   return { kind: draft.kind, measure: draft.measure.trim() || undefined, attributes, requiresTreatment: requiresHeatTreatment(attributes[TREATMENT_LEVEL]) };
 }
 
@@ -125,7 +129,22 @@ function OptionField({ label, value, options, onChange, placeholder, required = 
   );
 }
 
-export function ProductDraftFields({ draft, setDraft, levels }: { draft: ProductDraft; setDraft: Dispatch<SetStateAction<ProductDraft>>; levels: ProductLevel[] }) {
+export function ProductDraftFields({ draft, setDraft, levels, products }: { draft: ProductDraft; setDraft: Dispatch<SetStateAction<ProductDraft>>; levels: ProductLevel[]; products: Product[] }) {
+  const setKind = (kind: ProductKind) => setDraft((current) => {
+    const dimensions = palletDimensionsCm(current.measure);
+    const attributes = { ...current.attributes };
+    // Un modelo que no existe en el tipo elegido no se arrastra.
+    const model = levels.find((level) => level.id === "modelo");
+    const listed = (options: string[]) => options.some((option) => option.toLocaleLowerCase("es") === attributes.modelo?.toLocaleLowerCase("es"));
+    if (model && attributes.modelo && listed(model.options) && !listed(levelOptionsForKind(model, kind, products))) delete attributes.modelo;
+    return {
+      ...current, kind, attributes,
+      // El código sugerido acompaña al tipo mientras no se haya escrito otro.
+      code: current.code === suggestNextCode(products, current.kind) ? suggestNextCode(products, kind) : current.code,
+      lengthCm: dimensions ? String(dimensions.lengthCm).replace(".", ",") : "",
+      widthCm: dimensions ? String(dimensions.widthCm).replace(".", ",") : "",
+    };
+  });
   const setAttribute = (levelId: string, value: string) => setDraft((current) => {
     const attributes = { ...current.attributes, [levelId]: value };
     if (!value) delete attributes[levelId];
@@ -142,11 +161,11 @@ export function ProductDraftFields({ draft, setDraft, levels }: { draft: Product
     <>
       <fieldset className="sheet-group"><legend>Clasificación</legend>
         <label className="option-field"><span>Tipo</span>
-          <select value={draft.kind} onChange={(event) => setDraft((current) => ({ ...current, kind: event.target.value as ProductKind }))}>
-            {kindOptions.map((option) => <option key={option.value} value={option.value} disabled={!option.enabled && option.value !== draft.kind}>{option.label}</option>)}
+          <select value={draft.kind} onChange={(event) => setKind(event.target.value as ProductKind)}>
+            {kindOptions.map((option) => <option key={option.value} value={option.value}>{option.label}</option>)}
           </select>
         </label>
-        {levels.map((level) => level.id === MEASURE_LEVEL
+        {levels.filter((level) => levelAppliesToKind(level.id, draft.kind)).map((level) => level.id === MEASURE_LEVEL
           ? draft.kind === "Pallet" ? <div key={level.id} className="product-dimensions">
               <label className="option-field"><span>Ancho (cm) <em aria-hidden="true">*</em></span><input type="text" inputMode="decimal" value={draft.widthCm} onChange={(event) => setDimension("widthCm", event.target.value)} required /></label>
               <label className="option-field"><span>Largo (cm) <em aria-hidden="true">*</em></span><input type="text" inputMode="decimal" value={draft.lengthCm} onChange={(event) => setDimension("lengthCm", event.target.value)} required /></label>
@@ -157,7 +176,7 @@ export function ProductDraftFields({ draft, setDraft, levels }: { draft: Product
             ? <OptionField key={level.id} label={level.label} allowOther={false} value={draft.attributes[level.id] ?? ""} options={level.options} onChange={(value) => setAttribute(level.id, value)} placeholder=" " hint="Con HT lleva la marca NIMF 15." />
             : level.id === LOGO_LEVEL
               ? <OptionField key={level.id} label={level.label} allowOther={false} value={draft.attributes[level.id] ?? ""} options={level.options} onChange={(value) => setAttribute(level.id, value)} placeholder="Sin especificar" />
-            : <OptionField key={level.id} label={level.label} value={draft.attributes[level.id] ?? ""} options={level.options} onChange={(value) => setAttribute(level.id, value)} placeholder="Sin especificar" />)}
+            : <OptionField key={level.id} label={level.label} value={draft.attributes[level.id] ?? ""} options={levelOptionsForKind(level, draft.kind, products)} onChange={(value) => setAttribute(level.id, value)} placeholder="Sin especificar" />)}
       </fieldset>
       <fieldset className="sheet-group"><legend>Identificación</legend>
         <label className="option-field"><span>Código <em aria-hidden="true">*</em></span>

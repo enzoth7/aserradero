@@ -14,13 +14,39 @@ export const MEASURE_LEVEL = "medida";
 export const TREATMENT_LEVEL = "tratamiento";
 export const LOGO_LEVEL = "logo-propio";
 
-export const kindOptions: Array<{ value: ProductKind; label: string; enabled: boolean }> = [
-  { value: "Pallet", label: "Pallet", enabled: true },
-  { value: "Bin", label: "Bin (pendiente)", enabled: false },
-  { value: "Piso", label: "Parrilla (pendiente)", enabled: false },
+export const kindOptions: Array<{ value: ProductKind; label: string }> = [
+  { value: "Pallet", label: "Pallet" },
+  { value: "Bin", label: "Bin" },
+  { value: "Piso", label: "Parrilla" },
 ];
 
 export const kindNames: Record<ProductKind, string> = { Pallet: "Pallet", Bin: "Bin", Piso: "Parrilla" };
+
+/** Niveles de cada tipo según su hoja de la planilla PRODUCTOS. El pallet usa todos, también los que se agreguen. */
+const kindLevelIds: Partial<Record<ProductKind, ReadonlySet<string>>> = {
+  Bin: new Set([MEASURE_LEVEL, "modelo", "taco", "refuerzo", "identificacion", "terminacion", TREATMENT_LEVEL, LOGO_LEVEL]),
+  Piso: new Set([MEASURE_LEVEL, "corte-esquina", "terminacion", TREATMENT_LEVEL]),
+};
+
+export function levelAppliesToKind(levelId: string, kind: ProductKind) {
+  return kindLevelIds[kind]?.has(levelId) ?? true;
+}
+
+export function attributesForKind(attributes: ProductAttributes, kind: ProductKind): ProductAttributes {
+  return Object.fromEntries(Object.entries(attributes).filter(([levelId]) => levelAppliesToKind(levelId, kind)));
+}
+
+/** Los modelos de bin (x2, x3, Chacra) no se ofrecen en pallets ni al revés; uno sin usar se ofrece en ambos. */
+export function levelOptionsForKind(level: ProductLevel, kind: ProductKind, products: Array<Pick<Product, "kind" | "attributes" | "stockActive">>) {
+  if (level.id !== "modelo") return level.options;
+  const kindsByOption = new Map<string, Set<ProductKind>>();
+  for (const product of products) {
+    const value = product.attributes?.modelo?.trim().toLocaleLowerCase("es");
+    if (!value || product.stockActive === false) continue;
+    kindsByOption.set(value, (kindsByOption.get(value) ?? new Set<ProductKind>()).add(product.kind));
+  }
+  return level.options.filter((option) => kindsByOption.get(option.toLocaleLowerCase("es"))?.has(kind) ?? true);
+}
 
 /** Niveles de la planilla PRODUCTOS. La migración 20261104165453 carga los mismos. */
 export const defaultProductLevels: ProductLevel[] = [
@@ -96,7 +122,7 @@ type NameShape = Pick<Product, "kind" | "measure" | "attributes" | "requiresTrea
 
 /** Tipo · medida · un valor por nivel, en el orden de los niveles. */
 export function buildProductName(product: NameShape, levels: ProductLevel[] = defaultProductLevels, options: { fallbackHeat?: boolean } = {}) {
-  const parts: Array<string | undefined> = [product.kind, product.measure?.trim()];
+  const parts: Array<string | undefined> = [kindNames[product.kind], product.measure?.trim()];
   for (const level of levels) {
     if (level.id === MEASURE_LEVEL) continue;
     parts.push(level.id === TREATMENT_LEVEL && options.fallbackHeat === false ? product.attributes?.[TREATMENT_LEVEL]?.trim() : levelValue(product, level.id));
@@ -113,14 +139,17 @@ export function productKey(product: NameShape) {
   return [product.kind.toLowerCase(), normalizeMeasure(product.measure), ...pairs].join("|");
 }
 
-/** Siguiente código numérico libre. */
-export function suggestNextCode(products: Array<Pick<Product, "code">>) {
-  let highest = 0;
-  for (const product of products) {
+/** Siguiente código numérico libre a continuación de los del mismo tipo (los códigos no se repiten entre tipos). */
+export function suggestNextCode(products: Array<Pick<Product, "code" | "kind">>, kind: ProductKind) {
+  const numbers = products.flatMap((product) => {
     const match = product.code?.match(/(\d+)\s*$/);
-    if (match) highest = Math.max(highest, Number(match[1]));
-  }
-  return String(highest + 1);
+    return match ? [{ kind: product.kind, value: Number(match[1]) }] : [];
+  });
+  const sameKind = numbers.filter((item) => item.kind === kind);
+  const taken = new Set(numbers.map((item) => item.value));
+  let next = Math.max(0, ...(sameKind.length ? sameKind : numbers).map((item) => item.value)) + 1;
+  while (taken.has(next)) next += 1;
+  return String(next);
 }
 
 /** Id de nivel a partir del nombre: "Cantidad de tablas" → "cantidad-de-tablas". */

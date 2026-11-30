@@ -650,6 +650,9 @@ var init_capacity = __esm({
 });
 
 // app/classification.ts
+function levelAppliesToKind(levelId, kind) {
+  return kindLevelIds[kind]?.has(levelId) ?? true;
+}
 function canonicalProductName(value) {
   return value.replace(/\bSin marcado\b/giu, "Sin HT").replace(/\bCon marcado\b/giu, "Con HT").replace(/\bMarcado\b/giu, "Con HT");
 }
@@ -686,7 +689,7 @@ function levelValue(product, levelId) {
   return product.attributes?.[levelId]?.trim() ?? "";
 }
 function buildProductName(product, levels = defaultProductLevels, options = {}) {
-  const parts = [product.kind, product.measure?.trim()];
+  const parts = [kindNames[product.kind], product.measure?.trim()];
   for (const level of levels) {
     if (level.id === MEASURE_LEVEL) continue;
     parts.push(level.id === TREATMENT_LEVEL && options.fallbackHeat === false ? product.attributes?.[TREATMENT_LEVEL]?.trim() : levelValue(product, level.id));
@@ -720,13 +723,18 @@ function cleanOptions(options) {
   }
   return clean2;
 }
-var MEASURE_LEVEL, TREATMENT_LEVEL, LOGO_LEVEL, defaultProductLevels, requiresHeatTreatment;
+var MEASURE_LEVEL, TREATMENT_LEVEL, LOGO_LEVEL, kindNames, kindLevelIds, defaultProductLevels, requiresHeatTreatment;
 var init_classification = __esm({
   "app/classification.ts"() {
     "use strict";
     MEASURE_LEVEL = "medida";
     TREATMENT_LEVEL = "tratamiento";
     LOGO_LEVEL = "logo-propio";
+    kindNames = { Pallet: "Pallet", Bin: "Bin", Piso: "Parrilla" };
+    kindLevelIds = {
+      Bin: /* @__PURE__ */ new Set([MEASURE_LEVEL, "modelo", "taco", "refuerzo", "identificacion", "terminacion", TREATMENT_LEVEL, LOGO_LEVEL]),
+      Piso: /* @__PURE__ */ new Set([MEASURE_LEVEL, "corte-esquina", "terminacion", TREATMENT_LEVEL])
+    };
     defaultProductLevels = [
       {
         id: MEASURE_LEVEL,
@@ -1575,6 +1583,8 @@ function resolveAttributes(input, levels) {
   const known = new Set(levels.map((level) => level.id));
   const unknown = Object.keys(attributes).find((key) => key === MEASURE_LEVEL || !known.has(key));
   if (unknown) throw new Error(`El nivel \xAB${unknown}\xBB no existe.`);
+  const foreign = levels.find((level) => attributes[level.id] && !levelAppliesToKind(level.id, input.kind));
+  if (foreign) throw new Error(`El nivel \xAB${foreign.label}\xBB no corresponde a ${kindNames[input.kind]}.`);
   if (!attributes[TREATMENT_LEVEL] && typeof input.requiresTreatment === "boolean") {
     attributes[TREATMENT_LEVEL] = input.requiresTreatment ? "Con HT" : "Sin HT";
   }
@@ -6288,14 +6298,15 @@ function registerAdminTools(server, context) {
     summary: "Archivo quitado."
   });
   const productoCampos = {
-    tipo: tiposProducto.optional().describe("Obligatorio al crear."),
+    tipo: tiposProducto.optional().describe("Obligatorio al crear. Piso = parrilla."),
     medida: z2.string().optional().describe("Medida, por ejemplo 1200x1000."),
-    atributos: z2.record(z2.string(), z2.string()).optional().describe("Valor por nivel de clasificaci\xF3n (ver niveles_producto): clave = id del nivel."),
+    atributos: z2.record(z2.string(), z2.string()).optional().describe("Valor por nivel de clasificaci\xF3n (ver niveles_producto): clave = id del nivel. Bin no lleva corte-esquina; Piso (parrilla) s\xF3lo lleva corte-esquina, terminacion y tratamiento."),
     alturaCm: z2.number().positive().nullable().optional().describe("Altura en cm (m\xE1x. dos decimales); null para quitarla."),
     requiereHT: z2.boolean().optional(),
     codigo: z2.string().optional().describe("C\xF3digo num\xE9rico del producto. Obligatorio al crear."),
     nombreStock: z2.string().optional(),
-    clienteIds: z2.array(z2.string()).optional().describe("Clientes asociados.")
+    clienteIds: z2.array(z2.string()).optional().describe("Clientes asociados."),
+    activo: z2.boolean().optional().describe("Estado comercial en el cat\xE1logo: true = Activo, false = Inactivo. Si se omite, no cambia (los productos nuevos arrancan inactivos).")
   };
   tool(server, context, {
     name: "guardar_producto",
@@ -6313,7 +6324,8 @@ function registerAdminTools(server, context) {
         requiresTreatment: args.requiereHT,
         code: args.codigo,
         stockName: args.nombreStock,
-        clientIds: args.clienteIds
+        clientIds: args.clienteIds,
+        commercialActive: args.activo
       });
       if (args.productoId !== void 0 && !args.tipo) {
         const current = await callApi({ method: "GET", path: "/api/products" });
@@ -6989,14 +7001,15 @@ function registerReadTools(server, context) {
     input: {
       consulta: z5.string().optional().describe("Texto a buscar en nombre, medida o c\xF3digo."),
       tipo: z5.enum(["Pallet", "Piso", "Bin"]).optional(),
+      activo: z5.boolean().optional().describe("true = solo productos Activos; false = solo Inactivos. Cada producto trae su estado en commercialActive."),
       limite: z5.number().int().min(1).max(300).default(100)
     },
-    run: async ({ consulta, tipo, limite }) => {
+    run: async ({ consulta, tipo, activo, limite }) => {
       const response = await callApi({ method: "GET", path: "/api/products" });
       if (!response.ok) return fail(apiErrorMessage(response));
       const needle = normalize2(consulta ?? "");
       const all = (response.data.products ?? []).filter((product) => product.stockActive !== false);
-      const found = all.filter((product) => (!tipo || product.kind === tipo) && (!needle || normalize2(JSON.stringify(product)).includes(needle)));
+      const found = all.filter((product) => (!tipo || product.kind === tipo) && (activo === void 0 || Boolean(product.commercialActive) === activo) && (!needle || normalize2(JSON.stringify(product)).includes(needle)));
       return done(`Hay ${found.length} producto(s)${found.length > limite ? `; muestro ${limite}` : ""}.`, { total: found.length, productos: found.slice(0, limite) });
     }
   });

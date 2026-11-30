@@ -305,9 +305,9 @@ export function registerAdminTools(server: McpServer, context: ToolContext) {
 
   // ---- Productos -----------------------------------------------------------------------------------------------
   const productoCampos = {
-    tipo: tiposProducto.optional().describe("Obligatorio al crear."),
+    tipo: tiposProducto.optional().describe("Obligatorio al crear. Piso = parrilla."),
     medida: z.string().optional().describe("Medida, por ejemplo 1200x1000."),
-    atributos: z.record(z.string(), z.string()).optional().describe("Valor por nivel de clasificación (ver niveles_producto): clave = id del nivel."),
+    atributos: z.record(z.string(), z.string()).optional().describe("Valor por nivel de clasificación (ver niveles_producto): clave = id del nivel. Bin no lleva corte-esquina; Piso (parrilla) sólo lleva corte-esquina, terminacion y tratamiento."),
     alturaCm: z.number().positive().nullable().optional().describe("Altura en cm (máx. dos decimales); null para quitarla."),
     requiereHT: z.boolean().optional(),
     codigo: z.string().optional().describe("Código numérico del producto. Obligatorio al crear."),

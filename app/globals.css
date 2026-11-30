@@ -48,6 +48,7 @@
   --shadow-md: none;
   --shadow-lg: 0 18px 50px rgba(0, 0, 0, 0.16), 0 2px 6px rgba(0, 0, 0, 0.06);
   --spring: cubic-bezier(0.23, 1, 0.32, 1);
+  --chart-delivery: #b58900;
   --ease-drawer: cubic-bezier(0.32, 0.72, 0, 1);
   --rail-width: 60px;
   --rail-expanded: 196px;
@@ -6061,8 +6062,6 @@ input, select, textarea, button { font-size: max(13px, 1em); }
 .day-capacity .day-trip-count, .day-capacity .day-trip-count.unavailable { font-size: 12px !important; }
 .wizard-section > header .calendar-week-controls button svg { color: var(--accent) !important; }
 .wizard-section > header .calendar-week-controls button svg path { stroke: var(--accent) !important; }
-.home-metric { transition: background-color 140ms ease, border-color 140ms ease; }
-.home-list-row { transition: background-color 120ms ease; }
 .mobile-nav-backdrop { transition: opacity 200ms var(--spring); }
 @media (prefers-reduced-motion: no-preference) {
   .home-heading .primary-button, .control-new-order, .modal-actions .primary-button { transition: transform 120ms var(--spring), background-color 120ms ease; }
@@ -7194,3 +7193,46 @@ body { overflow-x: clip; }
 .status-badge { justify-self: start; min-height: 22px; display: inline-flex; align-items: center; padding: 0 8px; border-radius: 6px; font-size: 12px; font-weight: 650; }
 .status-badge.active { background: #e0f3e8; color: #146c3f; }
 .status-badge.inactive { background: #fde8e8; color: #b3261e; }
+
+/* Inicio: el tablero se llena al entrar y responde al puntero. Sin repeticiones en bucle. */
+.home-metric { transition: background-color 140ms ease, border-color 140ms ease, box-shadow 220ms var(--spring), transform 220ms var(--spring); }
+.home-list-row, .home-status-legend li { transition: background-color 140ms ease; }
+.home-list-row .home-list-main, .home-list-row .home-delivery-date { transition: transform 220ms var(--spring); }
+.home-chart-tooltip.recharts-default-tooltip { padding: 9px 12px !important; border: 0 !important; border-radius: 10px; background: var(--ink) !important; box-shadow: 0 8px 22px rgb(38 52 62 / 22%); font-size: 13px; }
+.home-chart-tooltip .recharts-tooltip-label { color: #fff; font-weight: 650; }
+.home-chart-tooltip .recharts-tooltip-item { color: #fff !important; }
+.home-stock-plot .recharts-bar-rectangle, .home-status-plot .recharts-pie-sector { transition: opacity 180ms ease, transform 240ms var(--spring); }
+.home-stock-plot .recharts-bar-rectangles:hover .recharts-bar-rectangle:not(:hover) { opacity: 0.4; }
+.home-status-plot .recharts-pie-sector { transform-box: view-box; transform-origin: 50% 50%; outline: none; }
+.home-status-chart[data-active] .recharts-pie-sector { opacity: 0.35; }
+.home-status-chart[data-active="1"] .recharts-pie-sector:nth-child(1),
+.home-status-chart[data-active="2"] .recharts-pie-sector:nth-child(2),
+.home-status-chart[data-active="3"] .recharts-pie-sector:nth-child(3) { opacity: 1; transform: scale(1.06); }
+.home-status-legend li { padding: 3px 6px; border-radius: 6px; }
+.home-status-legend li[data-current] { background: var(--brand-gray); }
+.home-status-total { text-align: center; }
+.home-status-total small { max-width: 96px; line-height: 1.2; }
+@media (hover: hover) {
+  .home-metric:hover { box-shadow: 0 10px 24px -8px color-mix(in srgb, var(--kpi-ink) 30%, transparent) !important; }
+  .home-metric[data-kpi="active-orders"]:hover { box-shadow: 0 10px 24px -8px rgb(38 52 62 / 45%) !important; }
+}
+@media (prefers-reduced-motion: no-preference) {
+  .home-metric { animation: home-metric-in 460ms var(--spring) backwards; }
+  .home-metric:nth-child(2) { animation-delay: 60ms; }
+  .home-metric:nth-child(3) { animation-delay: 120ms; }
+  .home-metric:nth-child(4) { animation-delay: 180ms; }
+  .home-chart-plot .recharts-label-list text { animation: home-fade-in 240ms ease-out; }
+  .home-status-total { animation: home-fade-in 200ms ease-out; }
+  .home-chart-active-dot { animation: home-fade-in 160ms ease-out; }
+  @media (hover: hover) {
+    .home-metric:hover { transform: translateY(-3px); }
+    .home-list-row:hover .home-list-main, .home-list-row:hover .home-delivery-date { transform: translateX(4px); }
+  }
+  .home-metric:active { transform: scale(0.985); transition-duration: 100ms; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .home-metric, .home-list-row .home-list-main, .home-list-row .home-delivery-date { transition-property: background-color, border-color, box-shadow; }
+  .home-status-chart[data-active] .recharts-pie-sector { transform: none !important; }
+}
+@keyframes home-metric-in { from { opacity: 0.35; transform: translateY(12px); } }
+@keyframes home-fade-in { from { opacity: 0; } }

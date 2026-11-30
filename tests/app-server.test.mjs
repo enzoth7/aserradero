@@ -657,6 +657,27 @@ test("identifica productos por niveles y rechaza repetidos", async () => {
   for (const id of [product.id, untreatedProduct.id, (await turned.json()).product.id, variantProduct.id, logoProduct.id, withoutTreatmentProduct.id]) assert.equal((await request(`/api/products/${id}`, { method: "DELETE" })).status, 200);
 });
 
+test("bin y parrilla sólo aceptan los niveles de su hoja", async () => {
+  const post = (body) => request("/api/products", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+  const bin = await post({ kind: "Bin", measure: "114 x 114", attributes: { modelo: "Chacra", taco: "Taco corrido", terminacion: "Cepillado", tratamiento: "Sin HT" }, code: "1021" });
+  assert.equal(bin.status, 201);
+  const binProduct = (await bin.json()).product;
+  const binCut = await post({ kind: "Bin", measure: "114 x 114", attributes: { "corte-esquina": "Con corte" }, code: "1022" });
+  assert.equal(binCut.status, 400);
+  assert.match((await binCut.json()).error, /Corte esquina.*Bin/);
+
+  const grate = await post({ kind: "Piso", measure: "132 x 105", attributes: { "corte-esquina": "Con corte", terminacion: "Rústico", tratamiento: "Sin HT" }, code: "1023" });
+  assert.equal(grate.status, 201);
+  const grateProduct = (await grate.json()).product;
+  assert.equal(grateProduct.stockName, "Parrilla · 132 x 105 · Con corte · Rústico · Sin HT");
+  for (const level of ["modelo", "taco", "refuerzo", "identificacion", "logo-propio"]) {
+    const rejected = await post({ kind: "Piso", measure: "132 x 105", attributes: { [level]: "x" }, code: "1024" });
+    assert.equal(rejected.status, 400, level);
+    assert.match((await rejected.json()).error, /no corresponde a Parrilla/);
+  }
+  for (const id of [binProduct.id, grateProduct.id]) assert.equal((await request(`/api/products/${id}`, { method: "DELETE" })).status, 200);
+});
+
 test("arma, reordena y protege los niveles de producto", async () => {
   const put = (levels) => request("/api/product-levels", { method: "PUT", headers: { "content-type": "application/json" }, body: JSON.stringify({ levels }) });
   const original = (await (await request("/api/product-levels")).json()).levels;
