@@ -62,6 +62,25 @@ En el calendario de producción, cada tarjeta muestra el producto y las unidades
 
 Los pedidos, sus líneas, los proveedores y el historial de cambios se guardan en Supabase. Las vistas de clientes, calendario, logística, producción, marcado y stock se calculan a partir de esos datos.
 
+## Usuarios y Logs
+
+Con la base real, la página y todas las rutas de `/api/*` piden usuario y contraseña (`app/auth/guard.ts`: se niega todo salvo `/api/session`). La sesión es una cookie firmada que dura 30 días. Con `DATA_BACKEND=memory` no se pide usuario, salvo que se cargue `ACCESS_TEST_USERS` (sólo pruebas).
+
+| Usuario | Ve y modifica | Logs |
+| --- | --- | --- |
+| `jony`, `adrian` | Todo | Sí |
+| `administrativo` | Todo; en Usuarios, sólo su cuenta | No |
+| `sistema` | Todo | Sí |
+
+- Los usuarios están en la tabla `app_users`. Sin contraseña no se puede entrar.
+- Generar contraseñas desde la consola (primera vez, o si ningún administrador puede entrar): `npm run user:password -- jony adrian` (usa `.env.local`, las muestra una sola vez y guarda sólo la huella). Cambiarla cierra las sesiones y la conexión de Claude de ese usuario.
+- Desde Configuración → Usuarios, cada uno cambia su nombre y su contraseña. Los administradores (`can_view_logs`) además crean usuarios, cambian accesos y contraseñas, y habilitan o deshabilitan. Nadie cambia su propio acceso y siempre queda un administrador habilitado. Los usuarios no se borran: se deshabilitan (tarda hasta 15 segundos en regir).
+- El mismo usuario sirve para conectar Claude. Los códigos compartidos (`MCP_PASSWORD`, `MCP_TOKEN`, `MCP_READ_TOKEN`) siguen valiendo sólo para el conector, dejando vacío el usuario; quedan en Logs como «Equipo». Al borrar `MCP_PASSWORD` dejan de valer también las conexiones viejas.
+- `ACCESS_SECRET` firma las sesiones; si falta se usa `MCP_TOKEN`. Al rotarla se cierran todas.
+- Tras diez intentos fallidos desde una misma conexión se espera 15 minutos (el conteo es por instancia del servidor).
+
+`/logs` muestra los ingresos, las salidas, los intentos rechazados y cada cambio hecho por la web o por Claude, con quién lo hizo y qué cambió (tabla `audit_log`, de solo agregado). Una operación nueva que modifique datos necesita su regla en `app/auth/changes.ts`; una prueba lo exige. Los cambios hechos directamente en la base (migraciones, SQL) no pasan por la app: toda migración que modifique datos agrega una fila a `audit_log` con `user_id` y `user_name` de Sistema y `via = 'sistema'`.
+
 ## MCP
 
 `/mcp` expone un servidor MCP completo del dashboard: todo lo que se puede ver o hacer en la aplicación se puede hacer desde Claude (66 herramientas). Cada herramienta llama a la misma ruta de `/api/*` que usa la pantalla, así que respeta las mismas validaciones y efectos.
@@ -85,16 +104,16 @@ Capacidad, stock y fechas son advertencias: las herramientas guardan igual e inf
 | --- | --- |
 | `MCP_TOKEN` | Token con permiso de lectura y escritura. |
 | `MCP_READ_TOKEN` | Token de solo lectura (opcional). |
-| ninguna | El MCP queda abierto pero solo de lectura. Las herramientas de escritura no se registran. |
+| ninguna | Con la base real el MCP rechaza todo. Con datos de ejemplo queda abierto de solo lectura. |
 
-Con algún token configurado, cada pedido debe enviar `Authorization: Bearer <token>`; sin él responde 401. Generá un token con `node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"` y cargalo como variable de entorno del servidor (nunca en el código). El token es compartido: quién hizo cada cambio se registra con el campo `responsable` de las herramientas (por defecto «Claude (MCP)»), no con una identidad individual. Importante: el token protege solo `/mcp`; las rutas `/api/*` de la aplicación no tienen autenticación.
+Con algún token configurado, cada pedido debe enviar `Authorization: Bearer <token>`; sin él responde 401. Generá un token con `node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"` y cargalo como variable de entorno del servidor (nunca en el código). Quien se conecta con su usuario queda como responsable por defecto, por ejemplo «Jony (MCP)»; con un código compartido queda «Claude (MCP)».
 
 **Desde el celular (y la web de Claude)**
 
 La app de Claude se conecta por OAuth, no por encabezados. El servidor ya lo incluye, sin base de datos (los códigos y tokens son datos firmados; rotar `MCP_TOKEN` cierra todas las sesiones):
 
 1. En claude.ai (web, con la cuenta que usan): Configuración → Conectores → Agregar conector personalizado. Nombre `Control operativo` y URL `https://dashboardoperativo.vercel.app/mcp`. No hace falta completar la configuración avanzada.
-2. Claude abre la página «Conectar al control operativo»: se escribe el código de acceso (`MCP_PASSWORD`; también sirve `MCP_TOKEN` para escritura o `MCP_READ_TOKEN` para solo lectura).
+2. Claude abre la página «Conectar al control operativo»: se escribe el usuario y la contraseña (o, con el usuario vacío, el código compartido `MCP_PASSWORD`; también sirve `MCP_TOKEN` para escritura o `MCP_READ_TOKEN` para solo lectura).
 3. El conector queda disponible en la app del celular con la misma cuenta, a cualquier hora. La sesión dura 90 días y se renueva sola al usarla.
 
 Si el formulario del conector (ChatGPT o Claude) pide Client ID y Client secret, se dejan vacíos: el servidor registra al cliente solo. Si se cargan a mano, se aceptan igual mientras la conexión vuelva a chatgpt.com o claude.ai; el código de acceso se escribe siempre en la página de autorización, nunca en esos campos.

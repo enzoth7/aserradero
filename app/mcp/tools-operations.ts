@@ -1,9 +1,9 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
-import { apiTool, cantidad, clean, fecha, identificador, momento, RESPONSABLE, type ToolContext } from "./kit";
+import { apiTool, cantidad, clean, fecha, identificador, momento, responsableActual, type ToolContext } from "./kit";
 
 const enc = (value: string | number) => encodeURIComponent(String(value));
-const responsable = z.string().min(1).optional().describe(`Quién lo hace. Si se omite, se registra «${RESPONSABLE}».`);
+const responsable = z.string().min(1).optional().describe("Quién lo hace. Si se omite, se registra la persona conectada.");
 
 /** Pedidos, producción, secadero y HT. */
 export function registerOperationTools(server: McpServer, context: ToolContext) {
@@ -214,7 +214,7 @@ export function registerOperationTools(server: McpServer, context: ToolContext) 
       path: "/api/treatment/batches",
       body: clean({
         productId: String(args.productoId), quantity: args.cantidad, performedAt: args.momento ?? new Date().toISOString(),
-        responsible: args.responsable ?? RESPONSABLE, orderLineId: args.lineaPedidoId, clientProductId: args.clienteProductoId, note: args.nota,
+        responsible: args.responsable ?? responsableActual(), orderLineId: args.lineaPedidoId, clientProductId: args.clienteProductoId, note: args.nota,
       }),
     }),
     summary: "HT registrado.",
@@ -235,7 +235,7 @@ export function registerOperationTools(server: McpServer, context: ToolContext) 
     request: (args) => ({
       method: "POST",
       path: "/api/treatment/results",
-      body: clean({ orderId: String(args.pedidoId), orderLineId: args.lineaId, date: args.fecha, responsible: args.responsable ?? RESPONSABLE, note: args.nota }),
+      body: clean({ orderId: String(args.pedidoId), orderLineId: args.lineaId, date: args.fecha, responsible: args.responsable ?? responsableActual(), note: args.nota }),
     }),
     summary: "Registrado como no realizado.",
   });
@@ -255,7 +255,7 @@ export function registerOperationTools(server: McpServer, context: ToolContext) 
     request: (args) => ({
       method: "POST",
       path: `/api/treatment/batches/${enc(args.loteId)}/reverse`,
-      body: { note: args.motivo, responsible: args.responsable ?? RESPONSABLE, performedAt: args.momento ?? new Date().toISOString() },
+      body: { note: args.motivo, responsible: args.responsable ?? responsableActual(), performedAt: args.momento ?? new Date().toISOString() },
     }),
     summary: "Lote revertido.",
   });

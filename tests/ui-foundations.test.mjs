@@ -32,7 +32,7 @@ test("el modal compartido gestiona foco, Escape, bloqueo y descarte", async () =
 test("la navegación sigue el orden del pedido, sin emojis ni rótulos de fase", async () => {
   const source = await readFile(navigationPath, "utf8");
   const areas = [...source.matchAll(/icon: "[a-z]+", name: "([^"]+)"/g)].map(([, name]) => name);
-  assert.deepEqual(areas, ["Inicio", "Pedidos", "Productos", "Producción", "Stock", "Secadero", "Logística"]);
+  assert.deepEqual(areas, ["Inicio", "Pedidos", "Productos", "Producción", "Stock", "Secadero", "Logística", "Configuración"]);
   assert.match(source, /href: "\/", label: "Resumen operativo"/);
   assert.match(source, /href: "\/calendario", label: "Calendario"/);
   for (const href of ["/produccion", "/stock", "/secadero", "/logistica", "/clientes", "/productos"]) assert.match(source, new RegExp(`href: "${href}"`));

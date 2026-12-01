@@ -1,5 +1,6 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z, type ZodRawShape } from "zod";
+import { currentActor } from "../auth/access";
 import { apiErrorMessage, callApi, shrink, type ApiRequest } from "./bridge";
 
 export type ToolContext = { canWrite: boolean };
@@ -8,7 +9,11 @@ export type ToolContext = { canWrite: boolean };
 export type Outcome = { ok: true; summary: string; data: unknown } | { ok: false; message: string };
 
 export const isoDate = /^\d{4}-\d{2}-\d{2}$/;
-export const RESPONSABLE = "Claude (MCP)";
+/** Quién queda registrado si no se indica otra persona: quien se conectó con su usuario, o el conector si el código es compartido. */
+export function responsableActual() {
+  const actor = currentActor();
+  return actor && !actor.shared ? `${actor.name} (MCP)` : "Claude (MCP)";
+}
 
 // ---- Esquemas de entrada compartidos --------------------------------------------------------------------------
 export const fecha = (detalle = "Fecha en formato AAAA-MM-DD.") => z.string().regex(isoDate, "Usá el formato AAAA-MM-DD.").describe(detalle);

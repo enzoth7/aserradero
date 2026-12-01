@@ -1,5 +1,6 @@
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
-import { accessForBearer, publicOrigin } from "../oauth/core";
+import { accessRequired, actorFor, runAs, sharedPerson, type Person } from "../auth/access";
+import { oauthEnabled, personForBearer, publicOrigin } from "../oauth/core";
 import { createMcpServer } from "./server";
 
 export const runtime = "nodejs";
@@ -20,31 +21,33 @@ function withCors(response: Response) {
 
 /**
  * Permisos de la conexión.
- * - MCP_TOKEN: token con permiso de lectura y escritura.
- * - MCP_READ_TOKEN: token de solo lectura (opcional).
- * - Sin ningún token configurado, el MCP queda abierto pero solo de lectura, como en la versión piloto.
+ * - Usuario y contraseña, o código compartido, por OAuth.
+ * - MCP_TOKEN y MCP_READ_TOKEN: tokens fijos de escritura y de solo lectura.
+ * - Sin nada configurado sólo se puede leer, y únicamente con los datos de ejemplo.
  */
-function accessFor(request: Request): "write" | "read" | "denied" {
-  if (!process.env.MCP_TOKEN?.trim() && !process.env.MCP_READ_TOKEN?.trim()) return "read";
+async function personFor(request: Request): Promise<Person | null> {
+  if (!oauthEnabled() && !accessRequired()) return sharedPerson("read");
   const sent = /^Bearer\s+(.+)$/i.exec(request.headers.get("authorization") ?? "")?.[1]?.trim() ?? "";
-  return accessForBearer(sent) ?? "denied";
+  return personForBearer(sent);
 }
 
 async function handle(request: Request) {
-  const access = accessFor(request);
-  if (access === "denied") {
+  const person = await personFor(request);
+  if (!person) {
     return withCors(new Response(JSON.stringify({ jsonrpc: "2.0", error: { code: -32001, message: "Falta el token de acceso o no es válido." }, id: null }), {
       status: 401,
       headers: { "content-type": "application/json", "WWW-Authenticate": `Bearer realm="mcp", resource_metadata="${publicOrigin(request)}/.well-known/oauth-protected-resource"` },
     }));
   }
-  const server = createMcpServer({ canWrite: access === "write" });
-  const transport = new WebStandardStreamableHTTPServerTransport({
-    sessionIdGenerator: undefined,
-    enableJsonResponse: true,
+  return runAs(actorFor(person, "mcp"), async () => {
+    const server = createMcpServer({ canWrite: person.scope === "write" });
+    const transport = new WebStandardStreamableHTTPServerTransport({
+      sessionIdGenerator: undefined,
+      enableJsonResponse: true,
+    });
+    await server.connect(transport);
+    return withCors(await transport.handleRequest(request));
   });
-  await server.connect(transport);
-  return withCors(await transport.handleRequest(request));
 }
 
 export async function POST(request: Request) {

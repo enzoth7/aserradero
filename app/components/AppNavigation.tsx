@@ -1,12 +1,13 @@
 "use client";
 
-import { Boxes, ClipboardList, Factory, Flame, House, Menu, Package, Plus, Truck, X, type LucideIcon } from "lucide-react";
+import { Boxes, ClipboardList, Factory, Flame, House, LogOut, Menu, Package, Plus, Settings, Truck, X, type LucideIcon } from "lucide-react";
 import { findArea, navigationAreas, type NavigationIcon } from "../navigation";
 import { AppLink } from "../navigation-client";
+import { useSession } from "./SessionGate";
 
 const icons: Record<NavigationIcon, LucideIcon> = {
   home: House, orders: ClipboardList, products: Package,
-  production: Factory, stock: Boxes, drying: Flame, logistics: Truck,
+  production: Factory, stock: Boxes, drying: Flame, logistics: Truck, settings: Settings,
 };
 
 export function MobileNavigationButton({ open, onClick }: { open: boolean; onClick: () => void }) {
@@ -15,6 +16,11 @@ export function MobileNavigationButton({ open, onClick }: { open: boolean; onCli
 
 export default function AppNavigation({ activeHref, open, onClose, onNewOrder }: { activeHref: string; open: boolean; onClose: () => void; onNewOrder: () => void }) {
   const area = findArea(activeHref);
+  const { person, signOut } = useSession();
+  const areas = navigationAreas
+    .filter((item) => !item.needsUser || person)
+    .map((item) => ({ ...item, pages: item.pages.filter((page) => !page.adminOnly || person?.canViewLogs) }));
+  const pages = areas.find((item) => item.id === area.id)?.pages ?? [];
 
   return <>
     <button type="button" className={`mobile-nav-backdrop ${open ? "visible" : ""}`} aria-label="Cerrar menú" tabIndex={open ? 0 : -1} onClick={onClose} />
@@ -27,7 +33,7 @@ export default function AppNavigation({ activeHref, open, onClose, onNewOrder }:
           </AppLink>
         </div>
         <nav className="rail-links" aria-label="Áreas">
-          {navigationAreas.map((item) => {
+          {areas.map((item) => {
             const Icon = icons[item.icon];
             const selected = item.id === area.id;
             return <AppLink key={item.id} href={item.pages[0].href} className={`control-area-link ${selected ? "selected" : ""}`} aria-label={item.name} aria-current={activeHref === item.pages[0].href ? "page" : undefined} title={item.name} onClick={onClose}>
@@ -45,13 +51,14 @@ export default function AppNavigation({ activeHref, open, onClose, onNewOrder }:
           <button type="button" className="sidebar-close" onClick={onClose} aria-label="Cerrar menú"><X size={19} aria-hidden="true" /></button>
         </div>
         <nav className="control-section-links" aria-label={`Secciones de ${area.name}`}>
-          {area.pages.map((page) => {
+          {pages.map((page) => {
             const active = page.href === activeHref;
             return <AppLink key={page.href} href={page.href} className={active ? "active" : ""} aria-current={active ? "page" : undefined} onClick={onClose}>
               <span>{page.label}</span>
             </AppLink>;
           })}
         </nav>
+        {person && <div className="control-session"><strong>{person.name}{person.scope === "read" && <small>Solo lectura</small>}</strong><button type="button" onClick={() => void signOut()} aria-label="Cerrar sesión" title="Cerrar sesión"><LogOut size={18} aria-hidden="true" /></button></div>}
       </div>
     </aside>
   </>;

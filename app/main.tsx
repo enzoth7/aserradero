@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { Analytics } from "@vercel/analytics/react";
 import Dashboard from "./Dashboard";
+import SessionGate from "./components/SessionGate";
 import NativeTableFilters from "./components/NativeTableFilters";
 import { NavigationProvider } from "./navigation-client";
 import { resolveRoute } from "./route-state";
@@ -26,7 +27,7 @@ function App() {
     return () => window.removeEventListener("popstate", onPopState);
   }, [route.href]);
 
-  return <NavigationProvider value={navigate}><Dashboard {...route} /><NativeTableFilters /><Analytics /></NavigationProvider>;
+  return <NavigationProvider value={navigate}><SessionGate><Dashboard {...route} /><NativeTableFilters /></SessionGate><Analytics /></NavigationProvider>;
 }
 
 createRoot(document.getElementById("root")!).render(<App />);

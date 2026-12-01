@@ -81,13 +81,13 @@ test("recorre el flujo completo: registro, código de acceso, token, uso y renov
     const page = await send(`/oauth/authorize?response_type=code&client_id=${encodeURIComponent(clientId)}&redirect_uri=${encodeURIComponent(REDIRECT)}&code_challenge=${challenge}&code_challenge_method=S256&state=estado-1`);
     assert.equal(page.status, 200);
     const html = await page.text();
-    assert.match(html, /Código de acceso/);
+    assert.match(html, /Contraseña/);
     assert.match(html, /type="password"/);
     assert.equal(page.headers.get("x-frame-options"), "DENY");
 
     const wrong = await authorize(clientId, challenge, "incorrecto");
     assert.equal(wrong.status, 401);
-    assert.match(await wrong.text(), /Código incorrecto/);
+    assert.match(await wrong.text(), /Usuario o contraseña incorrectos/);
 
     const granted = await authorize(clientId, challenge, "clave-corta-1234");
     assert.equal(granted.status, 302);

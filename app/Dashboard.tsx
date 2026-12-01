@@ -61,6 +61,8 @@ import type { ClientSummary } from "./components/ClientMasterView";
 import type { ClientProductOption } from "./master-data";
 import { uruguayDepartments } from "./uruguay-departments";
 
+const UsersView = lazy(() => import("./components/UsersView"));
+const LogsView = lazy(() => import("./components/LogsView"));
 const LevelsView = lazy(() => import("./components/LevelsView"));
 const TreatmentView = lazy(() => import("./TreatmentView"));
 const TreatmentEntryModal = lazy(() => import("./components/TreatmentEntryModal"));
@@ -79,7 +81,7 @@ const shipmentStatusLabels: Record<Shipment["status"], string> = {
   delivered: "Entregado",
   cancelled: "Cancelado",
 };
-export type DashboardSection = "inicio" | "pedidos" | "plan" | "calendario" | "logistica" | "produccion" | "secadero" | "stock" | "clientes" | "historial" | "proveedores" | "productos" | "niveles";
+export type DashboardSection = "inicio" | "pedidos" | "plan" | "calendario" | "logistica" | "produccion" | "secadero" | "stock" | "clientes" | "historial" | "proveedores" | "productos" | "niveles" | "logs" | "usuarios";
 
 const sectionPaths: Record<DashboardSection, string> = {
   inicio: "/",
@@ -95,6 +97,8 @@ const sectionPaths: Record<DashboardSection, string> = {
   proveedores: "/proveedores",
   productos: "/productos",
   niveles: "/niveles",
+  logs: "/logs",
+  usuarios: "/usuarios",
 };
 
 function visibleReference(order: OperationOrder) {
@@ -1317,7 +1321,7 @@ const requiredData: Record<DashboardSection, SharedDataKey[]> = {
   inicio: ["orders", "products"],
   calendario: [], pedidos: ["orders", "products", "levels"], historial: ["orders", "products", "levels"],
   productos: ["products", "levels"], niveles: ["levels"], clientes: ["clients", "orders", "products", "levels"], proveedores: ["providers"],
-  produccion: ["orders", "providers", "products"], plan: ["orders"], stock: [], secadero: ["orders", "products"], logistica: ["orders", "providers"],
+  produccion: ["orders", "providers", "products"], plan: ["orders"], stock: [], secadero: ["orders", "products"], logistica: ["orders", "providers"], logs: [], usuarios: [],
 };
 
 export default function Dashboard({ initialData, initialSection = "inicio", initialClientId, initialProductionView = "planning", initialProductionDate, initialRulesClientId, initialRulesProductIds, initialRulesDate, initialStockView = "inventory", initialStockProductId, initialLogisticsView = "transport", initialSecaderoView = "plan" }: { initialData?: DashboardInitialData; initialSection?: DashboardSection; initialClientId?: string; initialProductionView?: ProductionWorkspaceView; initialProductionDate?: string; initialRulesClientId?: string; initialRulesProductIds?: string[]; initialRulesDate?: string; initialStockView?: StockWorkspaceView; initialStockProductId?: string; initialLogisticsView?: LogisticsWorkspaceView; initialSecaderoView?: SecaderoWorkspaceView }) {
@@ -1730,7 +1734,7 @@ export default function Dashboard({ initialData, initialSection = "inicio", init
     productos: "Productos",
     niveles: "Niveles",
     historial: "Historial",
-    proveedores: "Proveedores",
+    proveedores: "Proveedores", logs: "Logs", usuarios: "Usuarios",
   };
   const activeHref = activeHrefFor(section, initialProductionView, initialLogisticsView, initialSecaderoView, initialStockView);
   const area = findArea(activeHref);
@@ -1843,6 +1847,8 @@ export default function Dashboard({ initialData, initialSection = "inicio", init
         : section === "secadero" ? initialSecaderoView === "registry" ? <TreatmentView orders={orderRows} products={productRows} productsRequiringTreatment={productsRequiringTreatment} initialDate={initialProductionDate} onOrderChanged={refreshOrder} /> : initialSecaderoView === "rules" ? <DryingRulesView /> : <SecaderoPlanView orders={activeOrders} products={productRows} productsRequiringTreatment={productsRequiringTreatment} onPlan={(order) => { setDryingPendingOnly(false); setDryingOrder(order); }} onPlanPending={(order) => { setDryingPendingOnly(true); setDryingOrder(order); }} onSaved={(order) => onPhaseSaved(order, "Secado reprogramado.")} onOpenRegistry={() => setHtEntryOpen(true)} />
         : section === "stock" ? initialStockView === "movements" ? <StockWorkspace initialProductId={initialStockProductId} /> : <StockView scope={initialStockView === "pamer" ? "pamer" : "general"} focusProductId={initialStockProductId} />
         : section === "productos" ? <ProductsView products={productRows} levels={levels} logisticsClasses={logisticsClasses} sizeError={sizeError} onEdit={setEditingProduct} onDelete={(product) => requestDelete({ kind: "products", id: product.id, label: productDisplayName(product) })} onAdd={() => setShowAddProduct(true)} />
+        : section === "logs" ? <LogsView />
+        : section === "usuarios" ? <UsersView />
         : section === "niveles" ? <LevelsView levels={levels} onSaved={setLevels} />
         : section === "proveedores" ? <ProvidersView providers={providerRows} onEdit={setEditingProvider} onAdd={() => setShowAddProvider(true)} />
         : <ClientMasterView clients={clients} products={productRows} levels={levels} initialClientId={initialClientId} onAdd={() => setShowAddClient(true)} onDelete={(id, name) => requestDelete({ kind: "clients", id, label: name })} onClientDeleted={clientDeleted} onClientUpdated={(updated) => setRegisteredClients((current) => current.map((client) => client.id === updated.id ? { ...client, name: updated.name, address: updated.address, department: updated.department, active: updated.active } : client))} onProductCreated={(product) => { setProductRows((current) => [...current.filter((item) => item.id !== product.id), product].sort(compareProductsByCode)); void refreshLevels(); }} />}

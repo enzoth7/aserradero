@@ -1,10 +1,10 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { apiErrorMessage, callApi } from "./bridge";
-import { apiTool, clean, done, fail, fecha, identificador, momento, RESPONSABLE, todayKey, tool, type ToolContext } from "./kit";
+import { apiTool, clean, done, fail, fecha, identificador, momento, responsableActual, todayKey, tool, type ToolContext } from "./kit";
 
 const enc = (value: string | number) => encodeURIComponent(String(value));
-const responsable = z.string().min(1).optional().describe(`Quién lo hace. Si se omite, se registra «${RESPONSABLE}».`);
+const responsable = z.string().min(1).optional().describe("Quién lo hace. Si se omite, se registra la persona conectada.");
 const estadoStock = z.enum(["pending_treatment", "ready"]).describe("pending_treatment = pendiente de HT; ready = listo.");
 const tiposProducto = z.enum(["Pallet", "Piso", "Bin"]);
 
@@ -33,7 +33,7 @@ export function registerAdminTools(server: McpServer, context: ToolContext) {
       body: clean({
         productId: String(args.productoId), movementType: args.tipo, stockState: args.estado, quantity: args.cantidad,
         occurredAt: args.momento ?? new Date().toISOString(), providerId: args.proveedorId, sourceReference: args.referencia, note: args.nota,
-        responsible: args.responsable ?? RESPONSABLE,
+        responsible: args.responsable ?? responsableActual(),
       }),
     }),
     summary: "Entrada de stock registrada.",
@@ -56,7 +56,7 @@ export function registerAdminTools(server: McpServer, context: ToolContext) {
     request: (args) => ({
       method: "POST",
       path: "/api/stock/movements/adjustments",
-      body: { productId: String(args.productoId), stockState: args.estado, quantityDelta: args.diferencia, reason: args.motivo, occurredAt: args.momento ?? new Date().toISOString(), responsible: args.responsable ?? RESPONSABLE },
+      body: { productId: String(args.productoId), stockState: args.estado, quantityDelta: args.diferencia, reason: args.motivo, occurredAt: args.momento ?? new Date().toISOString(), responsible: args.responsable ?? responsableActual() },
     }),
     summary: "Ajuste de stock registrado.",
   });
@@ -71,7 +71,7 @@ export function registerAdminTools(server: McpServer, context: ToolContext) {
     request: (args) => ({
       method: "POST",
       path: `/api/stock/movements/${enc(args.movimientoId)}/reverse`,
-      body: { reason: args.motivo, occurredAt: args.momento ?? new Date().toISOString(), responsible: args.responsable ?? RESPONSABLE },
+      body: { reason: args.motivo, occurredAt: args.momento ?? new Date().toISOString(), responsible: args.responsable ?? responsableActual() },
     }),
     summary: "Movimiento revertido.",
   });

@@ -1,4 +1,6 @@
-import { CODE_SECONDS, accessForCode, allowedRedirect, oauthCors, oauthEnabled, readParams, resolveClient, sign } from "../core";
+import { clearFailures, noteFailure, personForPassword, personForSharedCode, tooManyFailures } from "../../auth/access";
+import { recordFailedLogin, recordLogin } from "../../auth/audit";
+import { CODE_SECONDS, allowedRedirect, oauthCors, oauthEnabled, readParams, resolveClient, sign } from "../core";
 
 const page = (body: string, status = 200) => new Response(`<!doctype html>
 <html lang="es"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex">
@@ -34,8 +36,10 @@ function form(params: Record<string, string>, clientName: string, error = "") {
 <p><b>${escape(clientName)}</b> quiere leer y modificar el control operativo (pedidos, producción, logística y stock).</p>
 <form method="post" action="/oauth/authorize" autocomplete="off">
 ${hidden.filter((name) => params[name] !== undefined).map((name) => `<input type="hidden" name="${name}" value="${escape(params[name])}">`).join("")}
-<label for="code">Código de acceso</label>
-<input id="code" name="code" type="password" required autofocus autocapitalize="none" autocorrect="off" spellcheck="false" inputmode="text">
+<label for="user">Usuario</label>
+<input id="user" name="user" autofocus autocapitalize="none" autocorrect="off" spellcheck="false" value="${escape(params.user ?? "")}">
+<label for="code">Contraseña</label>
+<input id="code" name="code" type="password" required autocapitalize="none" autocorrect="off" spellcheck="false">
 ${error ? `<div class="error" role="alert">${escape(error)}</div>` : ""}
 <button type="submit">Autorizar</button>
 </form><small>Si no iniciaste esta conexión, cerrá esta página.</small>`, error ? 401 : 200);
@@ -54,12 +58,19 @@ export async function POST(request: Request) {
   const params = await readParams(request);
   const result = check(params);
   if ("error" in result) return page(`<h1>No se pudo conectar</h1><p>${escape(result.error ?? "")}</p>`, 400);
-  const scope = accessForCode(params.code ?? "");
-  if (!scope) {
+  if (tooManyFailures(request)) return form(params, result.client.name, "Demasiados intentos. Esperá 15 minutos.");
+  // Con el usuario vacío vale el código compartido, mientras exista.
+  const typedUser = params.user?.trim() ?? "";
+  const { person, known } = typedUser ? await personForPassword(typedUser, params.code ?? "") : { person: personForSharedCode(params.code ?? ""), known: undefined };
+  if (!person) {
+    noteFailure(request);
+    await recordFailedLogin(known, "mcp");
     await new Promise((resolve) => setTimeout(resolve, 1500));
-    return form(params, result.client.name, "Código incorrecto. Probá de nuevo.");
+    return form(params, result.client.name, "Usuario o contraseña incorrectos.");
   }
-  const code = sign({ t: "code", cid: params.client_id, ru: result.redirect, cc: params.code_challenge, scope }, CODE_SECONDS);
+  clearFailures(request);
+  await recordLogin(person, "mcp");
+  const code = sign({ t: "code", cid: params.client_id, ru: result.redirect, cc: params.code_challenge, scope: person.scope, id: person.id, v: person.version }, CODE_SECONDS);
   const target = new URL(result.redirect!);
   target.searchParams.set("code", code);
   if (params.state) target.searchParams.set("state", params.state);

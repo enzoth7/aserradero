@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
+// Sin token, el conector sólo queda abierto (y de lectura) con los datos de ejemplo.
+process.env.DATA_BACKEND = "memory";
+
 test("MCP endpoint is present and registers the read-only tools", async () => {
   const route = await import("../app/mcp/route.ts");
   assert.equal(typeof route.POST, "function");

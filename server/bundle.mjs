@@ -13,6 +13,797 @@ var __export = (target, all) => {
     __defProp(target, name, { get: all[name], enumerable: true });
 };
 
+// app/lib/supabase.ts
+function configuration(secret2 = false) {
+  const url = process.env.SUPABASE_URL;
+  const key = secret2 ? process.env.SUPABASE_SECRET_KEY : process.env.SUPABASE_PUBLISHABLE_KEY;
+  if (!url || !key) {
+    throw new Error(secret2 ? "Faltan SUPABASE_URL y SUPABASE_SECRET_KEY en el entorno de servidor." : "Faltan SUPABASE_URL y SUPABASE_PUBLISHABLE_KEY en el entorno.");
+  }
+  return { url: url.replace(/\/$/, ""), key };
+}
+async function supabaseRequest(path, options = {}) {
+  const { url, key } = configuration();
+  const headers2 = new Headers(options.headers);
+  headers2.set("apikey", key);
+  headers2.set("authorization", `Bearer ${key}`);
+  headers2.set("accept", "application/json");
+  if (options.body) headers2.set("content-type", "application/json");
+  if (options.prefer) headers2.set("prefer", options.prefer);
+  const response = await fetch(`${url}${path}`, { ...options, headers: headers2, cache: "no-store" });
+  const body = await response.text();
+  const payload = body ? JSON.parse(body) : null;
+  if (!response.ok) {
+    const message = payload?.message ?? payload?.error_description ?? "Error al consultar Supabase.";
+    throw new Error(String(message));
+  }
+  return payload;
+}
+async function supabaseServerRequest(path, options = {}) {
+  const { url, key } = configuration(true);
+  const headers2 = new Headers(options.headers);
+  headers2.set("apikey", key);
+  headers2.set("authorization", `Bearer ${key}`);
+  headers2.set("accept", "application/json");
+  if (options.body && !(options.body instanceof Blob) && !(options.body instanceof FormData)) headers2.set("content-type", "application/json");
+  if (options.prefer) headers2.set("prefer", options.prefer);
+  const response = await fetch(`${url}${path}`, { ...options, headers: headers2, cache: "no-store" });
+  const body = await response.text();
+  const payload = body ? JSON.parse(body) : null;
+  if (!response.ok) {
+    const error = new Error(String(payload?.message ?? payload?.error ?? "Error al consultar Supabase desde el servidor."));
+    error.code = payload?.code;
+    throw error;
+  }
+  return payload;
+}
+async function uploadPrivateAsset(path, file) {
+  return supabaseServerRequest(`/storage/v1/object/client-product-control/${path}`, {
+    method: "POST",
+    headers: { "content-type": file.type, "x-upsert": "false" },
+    body: file
+  });
+}
+async function createPrivateAssetUrl(path, expiresIn = 300) {
+  const { url } = configuration(true);
+  const payload = await supabaseServerRequest(`/storage/v1/object/sign/client-product-control/${path}`, {
+    method: "POST",
+    body: JSON.stringify({ expiresIn })
+  });
+  const signed = payload.signedURL ?? payload.signedUrl;
+  if (!signed) throw new Error("No se pudo generar el enlace temporal del archivo.");
+  return signed.startsWith("http") ? signed : `${url}${signed}`;
+}
+async function deletePrivateAsset(path) {
+  await supabaseServerRequest("/storage/v1/object/client-product-control", {
+    method: "DELETE",
+    body: JSON.stringify({ prefixes: [path] })
+  });
+}
+var init_supabase = __esm({
+  "app/lib/supabase.ts"() {
+    "use strict";
+  }
+});
+
+// app/auth/users.ts
+import { createHash, randomBytes, scrypt, scryptSync, timingSafeEqual } from "node:crypto";
+function fromMemory() {
+  const passwords = new Map((process.env.ACCESS_TEST_USERS ?? "").split(";").filter(Boolean).map((entry) => entry.split("=")));
+  const source = process.env.ACCESS_TEST_USERS ?? "";
+  if (memoryEdits.source !== source) memoryEdits = { source, users: /* @__PURE__ */ new Map() };
+  const base = memoryUsers.map((user) => {
+    const password = passwords.get(user.id);
+    if (password && !memoryHashes.has(password)) memoryHashes.set(password, hashPassword(password));
+    return { ...user, passwordHash: password ? memoryHashes.get(password) : null, active: Boolean(password) };
+  });
+  return [...base.map((user) => memoryEdits.users.get(user.id) ?? user), ...[...memoryEdits.users.values()].filter((user) => !base.some((item) => item.id === user.id))];
+}
+async function getUsers(fresh = false) {
+  if (memoryAccess()) return fromMemory();
+  if (!fresh && cache && cache.until > Date.now()) return cache.users;
+  const rows = await supabaseServerRequest("/rest/v1/app_users?select=id,name,scope,can_view_logs,password_hash,active&order=name.asc");
+  const users = rows.map((row) => ({ id: row.id, name: row.name, scope: row.scope, canViewLogs: row.can_view_logs, passwordHash: row.password_hash, active: row.active }));
+  cache = { users, until: Date.now() + CACHE_MS };
+  return users;
+}
+function userKey(value) {
+  return value.trim().toLocaleLowerCase("es").normalize("NFD").replace(new RegExp("\\p{Diacritic}", "gu"), "");
+}
+function hashPassword(password) {
+  const salt = randomBytes(16);
+  return `scrypt:${salt.toString("base64url")}:${scryptSync(password, salt, 32).toString("base64url")}`;
+}
+function passwordVersion(hash) {
+  return createHash("sha256").update(hash).digest("hex").slice(0, 16);
+}
+function matches(password, hash) {
+  const [, salt, expected] = hash.split(":");
+  const target = Buffer.from(expected ?? "", "base64url");
+  return new Promise((resolve) => {
+    scrypt(password, Buffer.from(salt ?? "", "base64url"), 32, (error, key) => resolve(!error && target.length === key.length && timingSafeEqual(key, target)));
+  });
+}
+async function checkPassword(username, password) {
+  const key = userKey(username);
+  const known = key && key.length <= 60 ? (await getUsers(true)).find((user) => user.id === key || userKey(user.name) === key) : void 0;
+  const usable = known?.active && known.passwordHash ? known : void 0;
+  const ok = password.length > 0 && password.length <= 200 && await matches(password, usable?.passwordHash ?? decoy);
+  return { user: ok && usable ? usable : null, known };
+}
+async function activeUser(id, version) {
+  const valid = (users) => users.find((user) => user.id === id && user.active && user.passwordHash && passwordVersion(user.passwordHash) === version) ?? null;
+  return valid(await getUsers()) ?? valid(await getUsers(true));
+}
+function validName(name, users, ownId) {
+  const clean2 = name.trim().replace(/\s+/g, " ");
+  if (!clean2 || clean2.length > 60) throw new Error("Indic\xE1 un nombre de hasta 60 caracteres.");
+  const key = userKey(clean2);
+  if (["equipo", "usuario desconocido"].includes(key) || users.some((user) => user.id !== ownId && (user.id === key || userKey(user.name) === key))) throw new Error("Ese nombre ya est\xE1 en uso.");
+  return clean2;
+}
+function validPassword(password) {
+  if (password.length < MIN_PASSWORD || password.length > 200) throw new Error(`La contrase\xF1a necesita entre ${MIN_PASSWORD} y 200 caracteres.`);
+  return hashPassword(password);
+}
+async function createUser(input) {
+  const users = await getUsers(true);
+  const name = validName(input.name, users);
+  const base = userKey(name).replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "") || "usuario";
+  let id = base;
+  for (let suffix = 2; users.some((user2) => user2.id === id); suffix += 1) id = `${base}-${suffix}`;
+  const user = { id, name, scope: input.canViewLogs ? "write" : input.scope, canViewLogs: input.canViewLogs, passwordHash: validPassword(input.password), active: true };
+  if (memoryAccess()) {
+    memoryEdits.users.set(id, user);
+    return user;
+  }
+  await supabaseServerRequest("/rest/v1/app_users", { method: "POST", prefer: "return=minimal", body: JSON.stringify({ id, name, scope: user.scope, can_view_logs: user.canViewLogs, password_hash: user.passwordHash, active: true }) });
+  cache = null;
+  return user;
+}
+async function updateUser(id, changes) {
+  const users = await getUsers(true);
+  const current = users.find((user) => user.id === id);
+  if (!current) return null;
+  const next = {
+    ...current,
+    name: changes.name === void 0 ? current.name : validName(changes.name, users, id),
+    passwordHash: changes.password === void 0 ? current.passwordHash : validPassword(changes.password),
+    active: changes.active ?? current.active,
+    canViewLogs: changes.canViewLogs ?? current.canViewLogs,
+    scope: changes.scope ?? current.scope
+  };
+  if (next.canViewLogs) next.scope = "write";
+  if (!users.some((user) => {
+    const item = user.id === id ? next : user;
+    return item.active && item.canViewLogs && item.passwordHash;
+  })) throw new Error("Tiene que quedar al menos un administrador habilitado.");
+  if (memoryAccess()) {
+    memoryEdits.users.set(id, next);
+    return next;
+  }
+  await supabaseServerRequest(`/rest/v1/app_users?id=eq.${encodeURIComponent(id)}`, { method: "PATCH", prefer: "return=minimal", body: JSON.stringify({ name: next.name, scope: next.scope, can_view_logs: next.canViewLogs, password_hash: next.passwordHash, active: next.active, updated_at: (/* @__PURE__ */ new Date()).toISOString() }) });
+  cache = null;
+  return next;
+}
+var CACHE_MS, cache, memoryUsers, memoryHashes, memoryEdits, memoryAccess, decoy, MIN_PASSWORD;
+var init_users = __esm({
+  "app/auth/users.ts"() {
+    "use strict";
+    init_supabase();
+    CACHE_MS = 15e3;
+    cache = null;
+    memoryUsers = [
+      { id: "jony", name: "Jony", scope: "write", canViewLogs: true },
+      { id: "adrian", name: "Adrian", scope: "write", canViewLogs: true },
+      { id: "administrativo", name: "Administrativo", scope: "write", canViewLogs: false },
+      { id: "sistema", name: "Sistema", scope: "write", canViewLogs: true },
+      { id: "visita", name: "Visita", scope: "read", canViewLogs: false }
+    ];
+    memoryHashes = /* @__PURE__ */ new Map();
+    memoryEdits = { source: "", users: /* @__PURE__ */ new Map() };
+    memoryAccess = () => process.env.DATA_BACKEND === "memory";
+    decoy = hashPassword(randomBytes(12).toString("hex"));
+    MIN_PASSWORD = 8;
+  }
+});
+
+// app/auth/access.ts
+import { AsyncLocalStorage } from "node:async_hooks";
+import { createHash as createHash2, timingSafeEqual as timingSafeEqual2 } from "node:crypto";
+function same(a, b) {
+  if (!a || !b) return false;
+  const left = Buffer.from(a), right = Buffer.from(b);
+  return left.length === right.length && timingSafeEqual2(left, right);
+}
+function accessRequired() {
+  return !memoryAccess() || Boolean(process.env.ACCESS_TEST_USERS?.trim());
+}
+function sharedCodes() {
+  const entries = [[process.env.MCP_PASSWORD, "write"], [process.env.MCP_TOKEN, "write"], [process.env.MCP_READ_TOKEN, "read"]];
+  return entries.flatMap(([value, scope]) => {
+    const code = value?.trim();
+    return code ? [{ id: `c:${createHash2("sha256").update(`compartido|${code}`).digest("hex").slice(0, 18)}`, scope, code }] : [];
+  });
+}
+async function personForPassword(username, password) {
+  const { user, known } = await checkPassword(username, password);
+  return { person: user ? fromUser(user) : null, known };
+}
+function personForSharedCode(code) {
+  const typed = code.trim();
+  const found = sharedCodes().find((item) => same(typed, item.code));
+  return found ? sharedPerson(found.scope, found.id) : null;
+}
+async function personById(id, version) {
+  if (typeof id !== "string" || !id) return null;
+  if (id.startsWith("c:")) {
+    const found = sharedCodes().find((item) => item.id === id);
+    return found ? sharedPerson(found.scope, found.id) : null;
+  }
+  const user = await activeUser(id, version);
+  return user ? fromUser(user) : null;
+}
+function actorFor(person, via) {
+  return { id: person.id, name: person.name, scope: person.scope, shared: person.shared, canViewLogs: person.canViewLogs, via };
+}
+function runAs(actor, task) {
+  return storage.run(actor, task);
+}
+function currentActor() {
+  return storage.getStore();
+}
+function origin(request) {
+  return request.headers.get("x-real-ip") ?? request.headers.get("x-forwarded-for")?.split(",")[0]?.trim() ?? "local";
+}
+function tooManyFailures(request) {
+  const entry = failures.get(origin(request));
+  return Boolean(entry && entry.until > Date.now() && entry.count >= MAX_FAILURES);
+}
+function noteFailure(request) {
+  const now2 = Date.now();
+  for (const [key2, entry2] of failures) if (entry2.until <= now2) failures.delete(key2);
+  const key = origin(request);
+  const entry = failures.get(key);
+  failures.set(key, { count: (entry?.count ?? 0) + 1, until: entry?.until ?? now2 + WINDOW_MS });
+}
+function clearFailures(request) {
+  failures.delete(origin(request));
+}
+var fromUser, sharedPerson, storage, WINDOW_MS, MAX_FAILURES, failures;
+var init_access = __esm({
+  "app/auth/access.ts"() {
+    "use strict";
+    init_users();
+    fromUser = (user) => ({ id: user.id, version: passwordVersion(user.passwordHash), name: user.name, scope: user.scope, shared: false, canViewLogs: user.canViewLogs });
+    sharedPerson = (scope, id = "") => ({ id, version: "", name: "Equipo", scope, shared: true, canViewLogs: false });
+    storage = new AsyncLocalStorage();
+    WINDOW_MS = 15 * 6e4;
+    MAX_FAILURES = 10;
+    failures = /* @__PURE__ */ new Map();
+  }
+});
+
+// app/auth/audit.ts
+async function append(entry) {
+  if (memoryAccess()) {
+    memoryLog.push({ ...structuredClone(entry), id: memoryLog.length + 1, at: (/* @__PURE__ */ new Date()).toISOString() });
+    return;
+  }
+  try {
+    await supabaseServerRequest("/rest/v1/audit_log", {
+      method: "POST",
+      prefer: "return=minimal",
+      body: JSON.stringify({ user_id: entry.userId, user_name: entry.userName, via: entry.via, kind: entry.kind, summary: entry.summary, entity_label: entry.entityLabel, changes: entry.changes, request: entry.request ?? null, method: entry.method, path: entry.path })
+    });
+  } catch (error) {
+    console.error("No se pudo registrar la actividad:", entry.summary, error);
+  }
+}
+function recordLogin(person, via) {
+  return append({ ...empty, ...identity(person), via, kind: "login", summary: via === "mcp" ? "Conect\xF3 el asistente" : "Ingres\xF3 al sistema" });
+}
+function recordLogout(person) {
+  return append({ ...empty, ...identity(person), via: "web", kind: "logout", summary: "Cerr\xF3 la sesi\xF3n" });
+}
+function recordFailedLogin(known, via) {
+  return append({ ...empty, userId: known?.id ?? null, userName: known?.name ?? "Usuario desconocido", via, kind: "login_failed", summary: "Intento de ingreso rechazado" });
+}
+function recordChange(actor, change) {
+  return append({ ...change, ...identity(actor), via: actor.via, kind: "change" });
+}
+async function listAudit(filter) {
+  const text2 = filter.text?.replace(/[,()*%\\"]/g, " ").trim();
+  if (memoryAccess()) {
+    const needle = text2?.toLocaleLowerCase("es");
+    return memoryLog.filter((entry) => (!filter.user || entry.userName === filter.user) && (!filter.userId || entry.userId === filter.userId) && (!filter.kinds || filter.kinds.includes(entry.kind)) && (!filter.from || entry.at >= new Date(filter.from).toISOString()) && (!filter.to || entry.at < new Date(filter.to).toISOString()) && (!filter.before || entry.id < filter.before) && (!needle || `${entry.summary} ${entry.entityLabel ?? ""}`.toLocaleLowerCase("es").includes(needle))).sort((a, b) => b.id - a.id).slice(0, filter.limit);
+  }
+  const query = new URLSearchParams({ select: "*", order: "id.desc", limit: String(filter.limit) });
+  if (filter.user) query.append("user_name", `eq.${filter.user}`);
+  if (filter.userId) query.append("user_id", `eq.${filter.userId}`);
+  if (filter.kinds) query.append("kind", `in.(${filter.kinds.join(",")})`);
+  if (filter.from) query.append("at", `gte.${filter.from}`);
+  if (filter.to) query.append("at", `lt.${filter.to}`);
+  if (filter.before) query.append("id", `lt.${filter.before}`);
+  if (text2) query.append("or", `(summary.ilike.*${text2}*,entity_label.ilike.*${text2}*)`);
+  const rows = await supabaseServerRequest(`/rest/v1/audit_log?${query}`);
+  return rows.map((row) => ({ id: row.id, at: row.at, userId: row.user_id, userName: row.user_name, via: row.via, kind: row.kind, summary: row.summary, entityLabel: row.entity_label, changes: row.changes ?? [], request: row.request, method: row.method, path: row.path }));
+}
+var memoryLog, empty, identity;
+var init_audit = __esm({
+  "app/auth/audit.ts"() {
+    "use strict";
+    init_supabase();
+    init_users();
+    memoryLog = [];
+    empty = { entityLabel: null, changes: [], request: null, method: null, path: null };
+    identity = (person) => ({ userId: person.shared ? null : person.id, userName: person.name });
+  }
+});
+
+// app/mcp/bridge.ts
+async function callApi({ method, path, query, body }) {
+  const { dispatch: dispatch2 } = await Promise.resolve().then(() => (init_router(), router_exports));
+  const url = new URL(`http://interno.local${path}`);
+  for (const [key, value] of Object.entries(query ?? {})) if (value !== void 0 && value !== "") url.searchParams.set(key, String(value));
+  const init = { method, headers: { accept: "application/json", ...body !== void 0 ? { "content-type": "application/json" } : {} } };
+  if (body !== void 0) init.body = JSON.stringify(body);
+  const response = await dispatch2(new Request(url, init));
+  const text2 = await response.text();
+  let data = text2;
+  if (!text2) data = { ok: response.ok };
+  else {
+    try {
+      data = JSON.parse(text2);
+    } catch {
+    }
+  }
+  return { ok: response.ok, status: response.status, data };
+}
+function apiErrorMessage(response) {
+  const data = response.data;
+  const message = typeof data === "object" && data && typeof data.error === "string" ? data.error : typeof data === "string" && data ? data : "";
+  if (response.status === 404) return message || "No se encontr\xF3 lo que se pidi\xF3. Revis\xE1 el identificador.";
+  if (response.status === 405) return "Esa operaci\xF3n no est\xE1 disponible.";
+  if (response.status >= 500) return message || "El servidor no pudo completar la operaci\xF3n. Prob\xE1 de nuevo en unos segundos.";
+  return message || `La operaci\xF3n fue rechazada (c\xF3digo ${response.status}).`;
+}
+function shrink(value) {
+  if (JSON.stringify(value)?.length <= MAX_CHARS) return value;
+  const trim = (item, depth) => {
+    if (Array.isArray(item)) {
+      const kept = item.slice(0, MAX_ITEMS).map((entry) => trim(entry, depth + 1));
+      return item.length > MAX_ITEMS ? [...kept, { _omitidos: item.length - MAX_ITEMS, _aviso: "Lista recortada: ped\xED un rango o filtro m\xE1s acotado." }] : kept;
+    }
+    if (item && typeof item === "object" && depth < 8) return Object.fromEntries(Object.entries(item).map(([key, entry]) => [key, trim(entry, depth + 1)]));
+    return item;
+  };
+  return trim(value, 0);
+}
+var MAX_CHARS, MAX_ITEMS;
+var init_bridge = __esm({
+  "app/mcp/bridge.ts"() {
+    "use strict";
+    MAX_CHARS = 12e4;
+    MAX_ITEMS = 100;
+  }
+});
+
+// app/auth/changes.ts
+function findRule(method, pathname) {
+  return rules.find((item) => item.method === method && item.path.test(pathname));
+}
+function show(value) {
+  if (value === void 0 || value === null || value === "") return "\u2014";
+  if (typeof value === "boolean") return value ? "S\xED" : "No";
+  if (Array.isArray(value)) return value.length ? value.map(show).join(", ") : "\u2014";
+  const text2 = String(value);
+  const day = /^(\d{4})-(\d{2})-(\d{2})$/.exec(text2);
+  return (day ? `${day[3]}/${day[2]}/${day[1]}` : values[text2] ?? text2).slice(0, 300);
+}
+function flat(kind, entity) {
+  const result = /* @__PURE__ */ new Map();
+  for (const key of tracked[kind]) result.set(labels[key] ?? key, show(entity?.[key]));
+  if (kind === "product" && isData(entity?.attributes)) for (const [key, value] of Object.entries(entity.attributes)) result.set(`Nivel ${key}`, show(value));
+  return result;
+}
+function entityLabel(kind, entity) {
+  if (!entity) return null;
+  if (kind === "order") return [entity.client, entity.reference].filter(Boolean).join(" \xB7 ") || null;
+  if (kind === "product") return [entity.code, entity.stockName ?? entity.measure].filter(Boolean).join(" \xB7 ") || null;
+  return typeof entity.name === "string" ? entity.name : null;
+}
+async function load(kind, id) {
+  const read = async (path) => {
+    const response = await callApi({ method: "GET", path });
+    return response.ok && isData(response.data) ? response.data : void 0;
+  };
+  if (kind === "order") {
+    const data = await read(`/api/orders/${encodeURIComponent(id)}`);
+    return isData(data?.order) ? data.order : void 0;
+  }
+  if (kind === "client") {
+    const data = await read(`/api/clients/${encodeURIComponent(id)}`);
+    return isData(data?.client) ? data.client : void 0;
+  }
+  const list = (await read(`/api/${kind}s`))?.[`${kind}s`];
+  return Array.isArray(list) ? list.filter(isData).find((item) => String(item.id) === id) : void 0;
+}
+function safe(value, depth = 0) {
+  if (Array.isArray(value)) return value.slice(0, 30).map((item) => safe(item, depth + 1));
+  if (isData(value)) {
+    if (depth > 4) return "\u2026";
+    return Object.fromEntries(Object.entries(value).slice(0, 40).map(([key, item]) => [key, /password|secret|token|contrase/i.test(key) ? "\u2026" : safe(item, depth + 1)]));
+  }
+  return typeof value === "string" ? value.slice(0, 500) : value;
+}
+function findOrderId(data) {
+  if (!isData(data)) return void 0;
+  for (const key of ["shipment", "allocation", "run", "line", "batch"]) if (isData(data[key]) && data[key].orderId) return String(data[key].orderId);
+  return data.orderId ? String(data.orderId) : void 0;
+}
+async function prepareChange(request, pathname) {
+  const found = findRule(request.method, pathname);
+  let body = {};
+  if (request.headers.get("content-type")?.includes("application/json")) {
+    const parsed = await request.clone().json().catch(() => null);
+    if (isData(parsed)) body = parsed;
+  }
+  const id = found?.path.exec(pathname)?.[1];
+  const before = found?.entity && id ? await load(found.entity, decodeURIComponent(id)).catch(() => void 0) : void 0;
+  return { rule: found, body, before, method: request.method, pathname };
+}
+async function describeChange({ rule: found, body, before, method, pathname }, responseData) {
+  const summary = !found ? `${method} ${pathname}` : typeof found.summary === "string" ? found.summary : found.summary(body);
+  const result = isData(responseData) ? responseData : {};
+  const changes = [];
+  let label = null;
+  if (found?.entity) {
+    const kind = found.entity;
+    const after = isData(result[kind]) ? result[kind] : void 0;
+    const direct = new RegExp(`^/api/${kind}s(/[^/]+)?$`).test(pathname);
+    label = entityLabel(kind, before ?? after) ?? entityLabel(kind, after);
+    if (direct && method === "PATCH" && before && after) {
+      const [old, now2] = [flat(kind, before), flat(kind, after)];
+      for (const key of /* @__PURE__ */ new Set([...old.keys(), ...now2.keys()])) {
+        const [from, to] = [old.get(key) ?? "\u2014", now2.get(key) ?? "\u2014"];
+        if (from !== to) changes.push({ label: key, before: from, after: to });
+      }
+    } else if (direct && method === "POST" && after) {
+      for (const [key, value] of flat(kind, after)) if (value !== "\u2014") changes.push({ label: key, after: value });
+    }
+    if (kind === "order" && pathname === "/api/orders" && Array.isArray(after?.lines)) {
+      changes.push({ label: "Productos", after: after.lines.filter(isData).map((line) => `${show(line.quantity)} \xD7 ${show(line.product)}`).join(", ").slice(0, 600) });
+    }
+  } else {
+    const orderId = findOrderId(responseData) ?? (body.orderId ? String(body.orderId) : void 0);
+    const productId = body.productId ? String(body.productId) : void 0;
+    const order = orderId ? entityLabel("order", await load("order", orderId).catch(() => void 0)) : null;
+    const product = productId ? entityLabel("product", await load("product", productId).catch(() => void 0)) : null;
+    label = [order, product].filter(Boolean).join(" \xB7 ") || (isData(result.resource) && typeof result.resource.name === "string" ? result.resource.name : typeof body.name === "string" ? body.name : null);
+  }
+  if (!changes.length) {
+    const skipped = found?.path.source.includes("logistics/config") || found?.path.source.includes("/updates") ? ["kind"] : [];
+    for (const [key, value] of Object.entries(body)) {
+      if (labels[key] && !skipped.includes(key) && !isData(value) && (!Array.isArray(value) || value.every((item) => typeof item !== "object"))) changes.push({ label: labels[key], after: show(value) });
+    }
+  }
+  return { summary, entityLabel: label?.slice(0, 200) ?? null, changes: changes.slice(0, 40), request: safe(body), method, path: pathname };
+}
+var rule, shipmentSteps, updates, configs, rules, labels, values, tracked, isData;
+var init_changes = __esm({
+  "app/auth/changes.ts"() {
+    "use strict";
+    init_bridge();
+    rule = (method, path, summary, entity) => ({ method, path: new RegExp(`^/api/${path.replace(/:id/g, "([^/]+)")}$`), summary, entity });
+    shipmentSteps = { ready: "Marc\xF3 un viaje como pronto", loaded: "Marc\xF3 un viaje como cargado", dispatched: "Despach\xF3 un viaje", delivered: "Marc\xF3 un viaje como entregado", cancelled: "Cancel\xF3 un viaje" };
+    updates = { entrega: "Registr\xF3 una entrega", direccion: "Cambi\xF3 la direcci\xF3n de entrega", despacho: "Registr\xF3 un despacho", incidencia: "Registr\xF3 una incidencia" };
+    configs = { settings: "Cambi\xF3 la jornada de log\xEDstica", vehicle: "Edit\xF3 un veh\xEDculo", driver: "Edit\xF3 un chofer", class: "Cambi\xF3 el tama\xF1o log\xEDstico", location: "Cambi\xF3 una ubicaci\xF3n", transport_capacity: "Cambi\xF3 la capacidad de transporte", client_limit: "Cambi\xF3 los l\xEDmites de un cliente" };
+    rules = [
+      rule("POST", "orders", "Cre\xF3 un pedido", "order"),
+      rule("PATCH", "orders/:id", (body) => body.cancelled === true ? "Cancel\xF3 el pedido" : "Edit\xF3 el pedido", "order"),
+      rule("DELETE", "orders/:id", "Elimin\xF3 el pedido", "order"),
+      rule("POST", "orders/:id/drying", "Program\xF3 el secadero", "order"),
+      rule("POST", "orders/:id/production-plan", "Planific\xF3 la producci\xF3n", "order"),
+      rule("POST", "orders/:id/shipments", "Cre\xF3 un viaje", "order"),
+      rule("POST", "orders/:id/transport", "Asign\xF3 el transporte", "order"),
+      rule("POST", "orders/:id/updates", (body) => updates[String(body.kind)] ?? "Registr\xF3 una novedad", "order"),
+      rule("PUT", "order-lines/:id/production-allocations", "Cambi\xF3 el reparto de producci\xF3n"),
+      rule("POST", "production-allocations/:id/complete", "Complet\xF3 una producci\xF3n"),
+      rule("POST", "production-allocations/:id/confirm", "Confirm\xF3 una producci\xF3n"),
+      rule("PATCH", "production-allocations/:id/move", "Movi\xF3 una producci\xF3n de d\xEDa"),
+      rule("POST", "production-allocations/:id/result", "Carg\xF3 el resultado de producci\xF3n"),
+      rule("PATCH", "shipments/:id", "Edit\xF3 un viaje"),
+      rule("POST", "shipments/:id/reschedule", "Reprogram\xF3 un viaje"),
+      rule("POST", "shipments/:id/transition", (body) => shipmentSteps[String(body.nextStatus)] ?? "Avanz\xF3 un viaje"),
+      rule("POST", "products", "Cre\xF3 un producto", "product"),
+      rule("PATCH", "products/:id", "Edit\xF3 el producto", "product"),
+      rule("DELETE", "products/:id", "Elimin\xF3 el producto", "product"),
+      rule("PUT", "product-levels", "Cambi\xF3 los niveles de producto"),
+      rule("POST", "clients", "Cre\xF3 un cliente", "client"),
+      rule("PATCH", "clients/:id", "Edit\xF3 el cliente", "client"),
+      rule("DELETE", "clients/:id", "Elimin\xF3 el cliente", "client"),
+      rule("POST", "clients/:id/products", "Habilit\xF3 un producto al cliente", "client"),
+      rule("PATCH", "client-products/:id", (body) => body.active === false ? "Deshabilit\xF3 un producto de un cliente" : "Edit\xF3 un producto de un cliente"),
+      rule("POST", "client-products/:id/assets", "Subi\xF3 un archivo de producto"),
+      rule("DELETE", "client-product-assets/:id", "Quit\xF3 un archivo de producto"),
+      rule("POST", "providers", "Cre\xF3 un proveedor", "provider"),
+      rule("PATCH", "providers/:id", "Edit\xF3 el proveedor", "provider"),
+      rule("DELETE", "providers/:id", "Elimin\xF3 el proveedor", "provider"),
+      rule("POST", "users", "Cre\xF3 un usuario", "user"),
+      rule("PATCH", "users/:id", (body) => body.newPassword !== void 0 ? "Cambi\xF3 una contrase\xF1a" : body.active === false ? "Deshabilit\xF3 un usuario" : body.active === true ? "Habilit\xF3 un usuario" : "Edit\xF3 un usuario", "user"),
+      rule("POST", "stock/movements/receipts", "Registr\xF3 una entrada de stock"),
+      rule("POST", "stock/movements/adjustments", "Ajust\xF3 el stock"),
+      rule("POST", "stock/movements/:id/reverse", "Revirti\xF3 un movimiento de stock"),
+      rule("POST", "treatment/batches", "Registr\xF3 un HT"),
+      rule("POST", "treatment/batches/:id/reverse", "Revirti\xF3 un lote de HT"),
+      rule("POST", "treatment/results", "Registr\xF3 el resultado de HT"),
+      rule("PUT", "capacity/adjustments", "Ajust\xF3 la capacidad de un d\xEDa"),
+      rule("PUT", "capacity/internal-production", "Cambi\xF3 la capacidad interna"),
+      rule("POST", "capacity/resources", "Cre\xF3 un recurso de producci\xF3n"),
+      rule("PATCH", "capacity/resources", "Edit\xF3 un recurso de producci\xF3n"),
+      rule("POST", "capacity/rules", "Cre\xF3 una regla de rendimiento"),
+      rule("PATCH", "capacity/rules", "Edit\xF3 una regla de rendimiento"),
+      rule("DELETE", "capacity/rules", "Elimin\xF3 una regla de rendimiento"),
+      rule("PUT", "capacity/transport", "Cambi\xF3 la capacidad de transporte"),
+      rule("PUT", "capacity/trip-adjustments", "Cambi\xF3 los viajes de un d\xEDa"),
+      rule("PUT", "logistics/config", (body) => configs[String(body.kind)] ?? "Cambi\xF3 la configuraci\xF3n de log\xEDstica"),
+      rule("POST", "logistics/routes/:id", "Calcul\xF3 la ruta de una salida"),
+      rule("POST", "logistics/runs", "Agend\xF3 una salida"),
+      rule("PATCH", "logistics/runs", "Edit\xF3 una salida")
+    ];
+    labels = {
+      client: "Cliente",
+      plannedDate: "Fecha de entrega",
+      orderDate: "Fecha del pedido",
+      requestedDeliveryDate: "Entrega pedida",
+      requested: "Cantidad",
+      transport: "Transporte",
+      notes: "Notas",
+      note: "Nota",
+      deliveryAddress: "Direcci\xF3n de entrega",
+      deliveryDateNote: "Aclaraci\xF3n de entrega",
+      productionDate: "Fecha de producci\xF3n",
+      importArrivalDate: "Llegada de importaci\xF3n",
+      newDate: "Nueva fecha",
+      reason: "Motivo",
+      responsible: "Responsable",
+      quantity: "Cantidad",
+      quantityDelta: "Diferencia",
+      actualQuantity: "Cantidad real",
+      actualDate: "Fecha real",
+      deliveredQuantity: "Entregado",
+      remittance: "Remito",
+      date: "Fecha",
+      name: "Nombre",
+      address: "Direcci\xF3n",
+      department: "Departamento",
+      active: "Activo",
+      type: "Tipo",
+      supplies: "Abastece",
+      code: "C\xF3digo",
+      stockName: "Nombre",
+      measure: "Medida",
+      kind: "Tipo",
+      heightCm: "Altura (cm)",
+      requiresTreatment: "Requiere HT",
+      commercialActive: "Activo en cat\xE1logo",
+      clientNames: "Clientes",
+      palletClass: "Tama\xF1o",
+      normalUnitsPerDay: "Normal por d\xEDa",
+      maximumUnitsPerDay: "M\xE1ximo por d\xEDa",
+      tripCapacity: "Viajes por d\xEDa",
+      scope: "Permiso",
+      canViewLogs: "Administrador"
+    };
+    values = { small: "Chico", large: "Grande", unclassified: "Sin clasificar", auto: "Autom\xE1tico", Piso: "Parrilla", pending_treatment: "Pendiente de HT", ready: "Listo", write: "Ver y modificar", read: "Solo lectura" };
+    tracked = {
+      order: ["client", "orderDate", "plannedDate", "requested", "transport", "deliveryAddress", "deliveryDateNote", "productionDate", "importArrivalDate", "notes"],
+      product: ["code", "kind", "stockName", "measure", "heightCm", "commercialActive", "clientNames"],
+      client: ["name", "address", "department", "active"],
+      provider: ["name", "type", "supplies"],
+      user: ["name", "scope", "canViewLogs", "active"]
+    };
+    isData = (value) => Boolean(value) && typeof value === "object" && !Array.isArray(value);
+  }
+});
+
+// app/oauth/core.ts
+import { createHash as createHash3, createHmac, timingSafeEqual as timingSafeEqual3 } from "node:crypto";
+function secret() {
+  const base = process.env.ACCESS_SECRET?.trim() || process.env.MCP_TOKEN?.trim() || process.env.MCP_READ_TOKEN?.trim();
+  return base ? createHmac("sha256", "oauth-v1").update(base).digest() : null;
+}
+function oauthEnabled() {
+  return secret() !== null;
+}
+function sign(payload, lifetimeSeconds) {
+  const key = secret();
+  if (!key) throw new Error("OAuth no est\xE1 habilitado.");
+  const body = b64(JSON.stringify(lifetimeSeconds ? { ...payload, exp: now() + lifetimeSeconds } : payload));
+  return `${body}.${b64(createHmac("sha256", key).update(body).digest())}`;
+}
+function verify(token, type) {
+  const key = secret();
+  const [body, signature] = token.split(".");
+  if (!key || !body || !signature) return null;
+  const expected = createHmac("sha256", key).update(body).digest();
+  const received = Buffer.from(signature, "base64url");
+  if (received.length !== expected.length || !timingSafeEqual3(received, expected)) return null;
+  try {
+    const payload = JSON.parse(Buffer.from(body, "base64url").toString("utf8"));
+    if (payload.t !== type) return null;
+    if (typeof payload.exp === "number" && payload.exp < now()) return null;
+    return payload;
+  } catch {
+    return null;
+  }
+}
+function issueTokens(person, clientId) {
+  return {
+    access_token: sign({ t: "access", scope: person.scope, id: person.id, v: person.version }, ACCESS_SECONDS),
+    token_type: "Bearer",
+    expires_in: ACCESS_SECONDS,
+    refresh_token: sign({ t: "refresh", scope: person.scope, id: person.id, v: person.version, cid: clientId }, REFRESH_SECONDS),
+    scope: "mcp"
+  };
+}
+async function personForToken(payload) {
+  if (!payload) return null;
+  if (payload.id !== void 0 && payload.id !== "") return personById(payload.id, payload.v);
+  if (!process.env.MCP_PASSWORD?.trim()) return null;
+  return payload.scope === "write" || payload.scope === "read" ? sharedPerson(payload.scope) : null;
+}
+async function personForBearer(sent) {
+  if (!sent) return null;
+  if (same(sent, process.env.MCP_TOKEN?.trim())) return sharedPerson("write");
+  if (same(sent, process.env.MCP_READ_TOKEN?.trim())) return sharedPerson("read");
+  return personForToken(verify(sent, "access"));
+}
+function trustedHost(uri) {
+  try {
+    const url = new URL(uri);
+    if (url.protocol !== "https:" || url.hash) return void 0;
+    return TRUSTED_HOSTS.find(({ host }) => url.hostname === host || url.hostname.endsWith(`.${host}`));
+  } catch {
+    return void 0;
+  }
+}
+function resolveClient(clientId, redirect) {
+  if (!clientId || clientId.length > 300) return null;
+  const registered = verify(clientId, "client");
+  if (registered) return { name: String(registered.name ?? "Claude"), uris: registered.uris };
+  const trusted = trustedHost(redirect);
+  return trusted ? { name: trusted.name, uris: [redirect] } : null;
+}
+function clientIdFrom(request, params) {
+  if (params.client_id) return params.client_id;
+  const basic = /^Basic\s+(.+)$/i.exec(request.headers.get("authorization") ?? "")?.[1];
+  return basic ? Buffer.from(basic, "base64").toString("utf8").split(":")[0] : "";
+}
+function pkceMatches(verifier, challenge) {
+  return same(createHash3("sha256").update(verifier).digest("base64url"), challenge);
+}
+function allowedRedirect(uri) {
+  try {
+    const url = new URL(uri);
+    if (url.hash) return false;
+    if (url.protocol === "https:") return true;
+    return url.protocol === "http:" && ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname);
+  } catch {
+    return false;
+  }
+}
+function publicOrigin(request) {
+  const configured = process.env.PUBLIC_URL?.trim().replace(/\/$/, "");
+  if (configured) return configured;
+  const host = request.headers.get("x-forwarded-host") ?? request.headers.get("host") ?? new URL(request.url).host;
+  const local = /^(localhost|127\.0\.0\.1|\[::1\])(:|$)/.test(host);
+  const protocol = request.headers.get("x-forwarded-proto")?.split(",")[0]?.trim() ?? (local ? "http" : "https");
+  return `${protocol}://${host}`;
+}
+function json(body, status = 200, extra = {}) {
+  return Response.json(body, { status, headers: { ...oauthCors, "Cache-Control": "no-store", ...extra } });
+}
+function oauthError(error, description, status = 400) {
+  return json({ error, error_description: description }, status);
+}
+async function readParams(request) {
+  const type = request.headers.get("content-type") ?? "";
+  const raw = type.includes("application/json") ? await request.json().catch(() => ({})) : Object.fromEntries(new URLSearchParams(await request.text()));
+  return Object.fromEntries(Object.entries(raw).filter(([, value]) => typeof value === "string"));
+}
+var ACCESS_SECONDS, REFRESH_SECONDS, CODE_SECONDS, b64, now, TRUSTED_HOSTS, oauthCors;
+var init_core = __esm({
+  "app/oauth/core.ts"() {
+    "use strict";
+    init_access();
+    ACCESS_SECONDS = 12 * 3600;
+    REFRESH_SECONDS = 90 * 24 * 3600;
+    CODE_SECONDS = 300;
+    b64 = (value) => Buffer.from(value).toString("base64url");
+    now = () => Math.floor(Date.now() / 1e3);
+    TRUSTED_HOSTS = [
+      { host: "chatgpt.com", name: "ChatGPT" },
+      { host: "chat.openai.com", name: "ChatGPT" },
+      { host: "openai.com", name: "ChatGPT" },
+      { host: "claude.ai", name: "Claude" },
+      { host: "claude.com", name: "Claude" }
+    ];
+    oauthCors = {
+      "Access-Control-Allow-Origin": "*",
+      "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+      "Access-Control-Allow-Headers": "Content-Type, Authorization, Mcp-Protocol-Version"
+    };
+  }
+});
+
+// app/auth/session.ts
+function isHttps(request) {
+  return (request.headers.get("x-forwarded-proto")?.split(",")[0]?.trim() ?? new URL(request.url).protocol.replace(":", "")) === "https";
+}
+function cookie(request, value, maxAge) {
+  return `${cookieName(request)}=${value}; Path=/; HttpOnly; SameSite=Strict; Max-Age=${maxAge}${isHttps(request) ? "; Secure" : ""}`;
+}
+function sessionCookie(request, person) {
+  return cookie(request, sign({ t: "session", id: person.id, v: person.version }, SESSION_SECONDS), SESSION_SECONDS);
+}
+function expiredCookie(request) {
+  return cookie(request, "", 0);
+}
+async function sessionPerson(request) {
+  const name = `${cookieName(request)}=`;
+  const value = (request.headers.get("cookie") ?? "").split(/;\s*/).find((part) => part.startsWith(name))?.slice(name.length);
+  const payload = value ? verify(value, "session") : null;
+  const person = payload ? await personById(payload.id, payload.v) : null;
+  return person?.shared ? null : person;
+}
+function fromOtherSite(request) {
+  const site = request.headers.get("sec-fetch-site");
+  return site !== null && site !== "same-origin" && site !== "none";
+}
+var SESSION_SECONDS, cookieName, sessionsEnabled;
+var init_session = __esm({
+  "app/auth/session.ts"() {
+    "use strict";
+    init_core();
+    init_access();
+    SESSION_SECONDS = 30 * 24 * 3600;
+    cookieName = (request) => isHttps(request) ? "__Host-operaciones" : "operaciones";
+    sessionsEnabled = () => oauthEnabled();
+  }
+});
+
+// app/auth/guard.ts
+function writes(request, pathname) {
+  return !["GET", "HEAD", "OPTIONS"].includes(request.method) && !(request.method === "POST" && readOnlyPost.test(pathname));
+}
+async function guard(request, pathname) {
+  if (!pathname.startsWith("/api/") || pathname === "/api/session") return {};
+  const internal = currentActor();
+  if (internal) return internal.scope === "read" && writes(request, pathname) ? { response: denied("Tu usuario es de solo lectura.", 403) } : { actor: internal };
+  if (!accessRequired()) return {};
+  if (!sessionsEnabled()) return { response: denied("El acceso no est\xE1 configurado en el servidor.", 503) };
+  const person = await sessionPerson(request);
+  if (!person) return { response: denied("Ingres\xE1 con tu usuario para continuar.", 401) };
+  if (writes(request, pathname)) {
+    if (fromOtherSite(request)) return { response: denied("La operaci\xF3n lleg\xF3 desde otro sitio y se rechaz\xF3.", 403) };
+    if (person.scope === "read" && !(request.method === "PATCH" && ownAccount.test(pathname))) return { response: denied("Tu usuario es de solo lectura.", 403) };
+  }
+  return { actor: actorFor(person, "web") };
+}
+var denied, readOnlyPost, ownAccount;
+var init_guard = __esm({
+  "app/auth/guard.ts"() {
+    "use strict";
+    init_access();
+    init_session();
+    denied = (error, status) => Response.json({ error }, { status, headers: { "Cache-Control": "no-store" } });
+    readOnlyPost = /^\/api\/client-product-assets\/[^/]+\/signed-url$/;
+    ownAccount = /^\/api\/users\/[^/]+$/;
+  }
+});
+
 // app/data.ts
 function getOrderStage(order) {
   if (order.stage) return order.stage;
@@ -428,8 +1219,8 @@ function datesBetween(from, to) {
 function sameId(left, right) {
   return left !== void 0 && right !== void 0 && String(left) === String(right);
 }
-function ruleIsCurrent(rule, date) {
-  return rule.validFrom <= date && (!rule.validTo || rule.validTo >= date);
+function ruleIsCurrent(rule2, date) {
+  return rule2.validFrom <= date && (!rule2.validTo || rule2.validTo >= date);
 }
 function statusPriority(status) {
   return { normal: 0, stretched: 1, missing_rule: 2, overloaded: 4 }[status];
@@ -449,9 +1240,9 @@ function buildProductionCapacity(input) {
     const rawAssignments = input.orders.flatMap((order) => order.lines.flatMap((line) => (line.productionAllocations ?? []).filter((allocation) => allocation.status !== "cancelled" && allocation.plannedDate === date).map((allocation) => ({ order, line, allocation }))));
     const summaries = rawAssignments.map(({ order, line, allocation }) => {
       const resourceId = allocation.productionResourceId;
-      const applicableRules = resourceId && line.clientProductId ? input.rules.filter((rule2) => sameId(rule2.resourceId, resourceId) && sameId(rule2.clientProductId, line.clientProductId) && rule2.productId === line.productId && ruleIsCurrent(rule2, date)) : [];
-      const storedRule = applicableRules.find((rule2) => sameId(rule2.id, allocation.capacityRuleId)) ?? (allocation.status !== "draft" ? input.rules.find((rule2) => sameId(rule2.id, allocation.capacityRuleId)) : void 0);
-      const rule = storedRule ?? (applicableRules.length === 1 ? applicableRules[0] : void 0);
+      const applicableRules = resourceId && line.clientProductId ? input.rules.filter((rule3) => sameId(rule3.resourceId, resourceId) && sameId(rule3.clientProductId, line.clientProductId) && rule3.productId === line.productId && ruleIsCurrent(rule3, date)) : [];
+      const storedRule = applicableRules.find((rule3) => sameId(rule3.id, allocation.capacityRuleId)) ?? (allocation.status !== "draft" ? input.rules.find((rule3) => sameId(rule3.id, allocation.capacityRuleId)) : void 0);
+      const rule2 = storedRule ?? (applicableRules.length === 1 ? applicableRules[0] : void 0);
       const plannedQuantity = allocation.plannedQuantity;
       const actualQuantity = allocation.actualQuantity;
       return {
@@ -464,10 +1255,10 @@ function buildProductionCapacity(input) {
         clientProductId: line.clientProductId,
         productName: line.product,
         resourceId,
-        capacityRuleId: rule?.id,
+        capacityRuleId: rule2?.id,
         applicableRuleIds: applicableRules.map((entry) => entry.id),
-        configurationLabel: rule?.configurationLabel,
-        peopleCount: rule?.peopleCount,
+        configurationLabel: rule2?.configurationLabel,
+        peopleCount: rule2?.peopleCount,
         plannedQuantity,
         plannedDate: allocation.plannedDate,
         actualQuantity,
@@ -477,8 +1268,8 @@ function buildProductionCapacity(input) {
         status: allocation.status,
         note: allocation.note,
         completionNote: allocation.completionNote,
-        normalUnitsPerDay: rule?.normalUnitsPerDay,
-        maximumUnitsPerDay: rule?.maximumUnitsPerDay
+        normalUnitsPerDay: rule2?.normalUnitsPerDay,
+        maximumUnitsPerDay: rule2?.maximumUnitsPerDay
       };
     });
     const resourceDays = resources.filter((resource) => resource.active).map((resource) => {
@@ -545,8 +1336,8 @@ function buildCapacitySnapshot(input) {
     const tripOrders = logisticsOrders.filter((order) => !order.shipments?.length && getOrderPlannedDate(order) === date);
     const internalProduction = ["assembly", "marking", "ht"].map((operation) => {
       const defaults = input.internalDefaults.find((item) => item.operation === operation);
-      const rule = defaults ? input.rules.find((item) => item.operation === operation && item.peopleCount === defaults.peopleCount) : void 0;
-      const baseCapacity = defaults?.manualCapacity ?? rule?.palletCapacity;
+      const rule2 = defaults ? input.rules.find((item) => item.operation === operation && item.peopleCount === defaults.peopleCount) : void 0;
+      const baseCapacity = defaults?.manualCapacity ?? rule2?.palletCapacity;
       const adjustmentEntry = input.adjustments.find((item) => item.date === date && item.resourceType === "internal_production" && item.operation === operation);
       const adjustment = adjustmentEntry?.palletAdjustment ?? 0;
       const capacity = adjustedCapacity(baseCapacity, adjustment);
@@ -755,79 +1546,6 @@ var init_classification = __esm({
   }
 });
 
-// app/lib/supabase.ts
-function configuration(secret2 = false) {
-  const url = process.env.SUPABASE_URL;
-  const key = secret2 ? process.env.SUPABASE_SECRET_KEY : process.env.SUPABASE_PUBLISHABLE_KEY;
-  if (!url || !key) {
-    throw new Error(secret2 ? "Faltan SUPABASE_URL y SUPABASE_SECRET_KEY en el entorno de servidor." : "Faltan SUPABASE_URL y SUPABASE_PUBLISHABLE_KEY en el entorno.");
-  }
-  return { url: url.replace(/\/$/, ""), key };
-}
-async function supabaseRequest(path, options = {}) {
-  const { url, key } = configuration();
-  const headers = new Headers(options.headers);
-  headers.set("apikey", key);
-  headers.set("authorization", `Bearer ${key}`);
-  headers.set("accept", "application/json");
-  if (options.body) headers.set("content-type", "application/json");
-  if (options.prefer) headers.set("prefer", options.prefer);
-  const response = await fetch(`${url}${path}`, { ...options, headers, cache: "no-store" });
-  const body = await response.text();
-  const payload = body ? JSON.parse(body) : null;
-  if (!response.ok) {
-    const message = payload?.message ?? payload?.error_description ?? "Error al consultar Supabase.";
-    throw new Error(String(message));
-  }
-  return payload;
-}
-async function supabaseServerRequest(path, options = {}) {
-  const { url, key } = configuration(true);
-  const headers = new Headers(options.headers);
-  headers.set("apikey", key);
-  headers.set("authorization", `Bearer ${key}`);
-  headers.set("accept", "application/json");
-  if (options.body && !(options.body instanceof Blob) && !(options.body instanceof FormData)) headers.set("content-type", "application/json");
-  if (options.prefer) headers.set("prefer", options.prefer);
-  const response = await fetch(`${url}${path}`, { ...options, headers, cache: "no-store" });
-  const body = await response.text();
-  const payload = body ? JSON.parse(body) : null;
-  if (!response.ok) {
-    const error = new Error(String(payload?.message ?? payload?.error ?? "Error al consultar Supabase desde el servidor."));
-    error.code = payload?.code;
-    throw error;
-  }
-  return payload;
-}
-async function uploadPrivateAsset(path, file) {
-  return supabaseServerRequest(`/storage/v1/object/client-product-control/${path}`, {
-    method: "POST",
-    headers: { "content-type": file.type, "x-upsert": "false" },
-    body: file
-  });
-}
-async function createPrivateAssetUrl(path, expiresIn = 300) {
-  const { url } = configuration(true);
-  const payload = await supabaseServerRequest(`/storage/v1/object/sign/client-product-control/${path}`, {
-    method: "POST",
-    body: JSON.stringify({ expiresIn })
-  });
-  const signed = payload.signedURL ?? payload.signedUrl;
-  if (!signed) throw new Error("No se pudo generar el enlace temporal del archivo.");
-  return signed.startsWith("http") ? signed : `${url}${signed}`;
-}
-async function deletePrivateAsset(path) {
-  await supabaseServerRequest("/storage/v1/object/client-product-control", {
-    method: "DELETE",
-    body: JSON.stringify({ prefixes: [path] })
-  });
-}
-var init_supabase = __esm({
-  "app/lib/supabase.ts"() {
-    "use strict";
-  }
-});
-
 // app/master-data.ts
 function clientProductReady(item) {
   return Boolean((item.product?.code ?? item.code).trim());
@@ -942,7 +1660,7 @@ function seedMemoryPalletProductionRules(relation) {
   if (!relation.active || relation.product.kind !== "Pallet") return;
   for (const baseline of palletProductionDefaults(relation.product.attributes?.modelo)) {
     const resource = memoryProductionResources.find((item) => item.id === baseline.resourceId && item.active);
-    if (!resource || memoryProductionRules.some((rule) => String(rule.clientProductId) === String(relation.id) && String(rule.resourceId) === String(resource.id))) continue;
+    if (!resource || memoryProductionRules.some((rule2) => String(rule2.clientProductId) === String(relation.id) && String(rule2.resourceId) === String(resource.id))) continue;
     memoryProductionRules.push({
       id: `rule-${memoryProductionId++}`,
       resourceId: resource.id,
@@ -1316,7 +2034,7 @@ async function deleteClient(id) {
     const nextClientProducts = memoryClientProducts.filter((cp) => cp.clientId !== trimmedId);
     memoryClientProducts.length = 0;
     memoryClientProducts.push(...nextClientProducts);
-    const keptRules = memoryProductionRules.filter((rule) => !clientProductIds.has(String(rule.clientProductId)));
+    const keptRules = memoryProductionRules.filter((rule2) => !clientProductIds.has(String(rule2.clientProductId)));
     memoryProductionRules.length = 0;
     memoryProductionRules.push(...keptRules);
     const clientIndex = memoryClients.findIndex((c) => c.id === trimmedId);
@@ -1715,7 +2433,7 @@ async function updateProduct(id, input) {
     });
     const kept = memoryClientProducts.filter((item) => item.productId !== id || wanted.has(item.clientId) || usedLink(item.id));
     const keptIds = new Set(kept.map((item) => String(item.id)));
-    const keptRules = memoryProductionRules.filter((rule) => rule.clientProductId === void 0 || keptIds.has(String(rule.clientProductId)));
+    const keptRules = memoryProductionRules.filter((rule2) => rule2.clientProductId === void 0 || keptIds.has(String(rule2.clientProductId)));
     memoryProductionRules.length = 0;
     memoryProductionRules.push(...keptRules);
     memoryClientProducts.length = 0;
@@ -1738,7 +2456,7 @@ async function deleteProduct(id) {
   const usedBy = memoryOrders.filter((order) => order.lines.some((line) => line.productId === id));
   if (usedBy.length) throw new Error(`No se puede eliminar: el producto figura en ${usedBy.length} pedido(s) de ${[...new Set(usedBy.map((order) => order.client))].join(", ")}. Cancel\xE1 o elimin\xE1 esos pedidos primero.`);
   const remaining = memoryClientProducts.filter((item) => item.productId !== id);
-  const keptRules = memoryProductionRules.filter((rule) => rule.productId !== id);
+  const keptRules = memoryProductionRules.filter((rule2) => rule2.productId !== id);
   memoryProductionRules.length = 0;
   memoryProductionRules.push(...keptRules);
   memoryClientProducts.length = 0;
@@ -2345,7 +3063,7 @@ function productionProducts(products2) {
 async function getCapacity(from, to) {
   if (useMemoryStore) return buildCapacitySnapshot({ from, to, rules: memoryCapacityRules, internalDefaults: memoryInternalDefaults, availablePeople: memoryAvailablePeople, externalDefaults: memoryExternalDefaults, transportDefaults: memoryTransportDefaults, adjustments: memoryCapacityAdjustments, orders: memoryOrders, providers: memoryProviders, productionResources: memoryProductionResources, productionRules: memoryProductionRules, productionProducts: productionProducts(memoryProducts) });
   const range = `adjustment_date=gte.${from}&adjustment_date=lte.${to}`;
-  const [rules, internal, team, external, transport, adjustments, orders2, providers2, resources, productionRules, products2] = await Promise.all([
+  const [rules2, internal, team, external, transport, adjustments, orders2, providers2, resources, productionRules, products2] = await Promise.all([
     supabaseRequest("/rest/v1/capacity_rules?select=operation,people_count,pallet_capacity&order=operation.asc,people_count.asc"),
     supabaseRequest("/rest/v1/internal_production_defaults?select=operation,people_count,manual_capacity"),
     supabaseRequest("/rest/v1/internal_team_capacity?select=available_people&id=eq.true"),
@@ -2365,7 +3083,7 @@ async function getCapacity(from, to) {
     to,
     orders: orders2,
     providers: providers2,
-    rules: rules.map((item) => ({ operation: item.operation, peopleCount: item.people_count, palletCapacity: item.pallet_capacity })),
+    rules: rules2.map((item) => ({ operation: item.operation, peopleCount: item.people_count, palletCapacity: item.pallet_capacity })),
     internalDefaults: internal.map((item) => ({ operation: item.operation, peopleCount: item.people_count, manualCapacity: item.manual_capacity ?? void 0 })),
     availablePeople: team[0]?.available_people,
     externalDefaults: external.map((item) => ({ id: item.id, providerId: item.provider_id, operation: item.operation, palletCapacity: item.pallet_capacity, status: item.status })),
@@ -2471,9 +3189,9 @@ async function createProductionRule(input) {
     const overlaps = memoryProductionRules.some((item) => String(item.resourceId) === String(value.resourceId) && String(item.clientProductId ?? "") === String(value.clientProductId ?? "") && item.productId === value.productId && (item.peopleCount ?? 0) === (value.peopleCount ?? 0) && item.validFrom <= (value.validTo ?? "9999-12-31") && value.validFrom <= (item.validTo ?? "9999-12-31"));
     if (overlaps) throw new Error("Ya existe una regla vigente para ese recurso, producto y configuraci\xF3n.");
     const product2 = memoryProducts.find((item) => item.id === value.productId);
-    const rule = { id: `rule-${memoryProductionId++}`, ...value, productName: product2 ? productLabel(product2) : value.productId, createdAt: (/* @__PURE__ */ new Date()).toISOString() };
-    memoryProductionRules.push(rule);
-    return rule;
+    const rule2 = { id: `rule-${memoryProductionId++}`, ...value, productName: product2 ? productLabel(product2) : value.productId, createdAt: (/* @__PURE__ */ new Date()).toISOString() };
+    memoryProductionRules.push(rule2);
+    return rule2;
   }
   const rows = await supabaseServerRequest("/rest/v1/production_capacity_rules?select=*", { method: "POST", prefer: "return=representation", body: JSON.stringify({ resource_id: value.resourceId, product_id: value.productId, client_product_id: value.clientProductId ?? null, people_count: value.peopleCount ?? null, configuration_label: value.configurationLabel, normal_units_per_day: value.normalUnitsPerDay, maximum_units_per_day: value.maximumUnitsPerDay, valid_from: value.validFrom, valid_to: value.validTo ?? null, source: value.source, note: value.note ?? null }) });
   const row = rows[0];
@@ -2487,13 +3205,13 @@ async function updateProductionRule(id, input) {
     if (!link || link.productId !== value.productId) throw new Error("El producto no pertenece al cliente seleccionado.");
   }
   if (useMemoryStore) {
-    const rule = memoryProductionRules.find((item) => String(item.id) === String(id));
-    if (!rule) return null;
+    const rule2 = memoryProductionRules.find((item) => String(item.id) === String(id));
+    if (!rule2) return null;
     const overlaps = memoryProductionRules.some((item) => String(item.id) !== String(id) && String(item.resourceId) === String(value.resourceId) && String(item.clientProductId ?? "") === String(value.clientProductId ?? "") && item.productId === value.productId && (item.peopleCount ?? 0) === (value.peopleCount ?? 0) && item.validFrom <= (value.validTo ?? "9999-12-31") && value.validFrom <= (item.validTo ?? "9999-12-31"));
     if (overlaps) throw new Error("Ya existe una regla vigente para ese recurso, producto y configuraci\xF3n.");
     const product2 = memoryProducts.find((item) => item.id === value.productId);
-    Object.assign(rule, value, { productName: product2 ? productLabel(product2) : value.productId });
-    return rule;
+    Object.assign(rule2, value, { productName: product2 ? productLabel(product2) : value.productId });
+    return rule2;
   }
   const rows = await supabaseServerRequest(`/rest/v1/production_capacity_rules?id=eq.${encodeURIComponent(String(id))}&select=*`, {
     method: "PATCH",
@@ -2576,8 +3294,8 @@ async function confirmProductionAllocation(id, resourceId, capacityRuleId, overl
   }
   const found = findMemoryAllocation(id);
   if (!found || found.allocation.status !== "draft") throw new Error("Solo se confirman asignaciones en borrador.");
-  const rule = memoryProductionRules.find((item) => String(item.id) === String(capacityRuleId));
-  if (!rule || String(rule.resourceId) !== String(resourceId) || rule.productId !== found.line.productId || String(rule.clientProductId) !== String(found.line.clientProductId)) throw new Error("Seleccione una regla vigente para el recurso y producto del cliente.");
+  const rule2 = memoryProductionRules.find((item) => String(item.id) === String(capacityRuleId));
+  if (!rule2 || String(rule2.resourceId) !== String(resourceId) || rule2.productId !== found.line.productId || String(rule2.clientProductId) !== String(found.line.clientProductId)) throw new Error("Seleccione una regla vigente para el recurso y producto del cliente.");
   const previousResource = found.allocation.productionResourceId;
   const previousRule = found.allocation.capacityRuleId;
   found.allocation.productionResourceId = resourceId;
@@ -3765,7 +4483,7 @@ async function evaluateLogisticsRoute(id) {
   const settings = config.settings;
   let status = "no_data";
   let reason = "Faltan la clave de rutas o ubicaciones para estimar el recorrido.";
-  let origin = settings.originLongitude !== void 0 && settings.originLatitude !== void 0 ? [settings.originLongitude, settings.originLatitude] : void 0;
+  let origin2 = settings.originLongitude !== void 0 && settings.originLatitude !== void 0 ? [settings.originLongitude, settings.originLatitude] : void 0;
   let destination = run.destinationLongitude !== void 0 && run.destinationLatitude !== void 0 ? [run.destinationLongitude, run.destinationLatitude] : void 0;
   let distance;
   let duration;
@@ -3774,14 +4492,14 @@ async function evaluateLogisticsRoute(id) {
     reason = "Retira el cliente: no se calcula un recorrido de la flota.";
   } else if (key && run.destinationAddress) {
     try {
-      origin ??= await geocode(settings.originAddress, key);
+      origin2 ??= await geocode(settings.originAddress, key);
       destination ??= await geocode(run.destinationAddress, key);
-      if (origin && destination) {
+      if (origin2 && destination) {
         if (settings.originLatitude === void 0 && settings.originLongitude === void 0) {
-          if (memory) memorySettings = { ...memorySettings, originLatitude: origin[1], originLongitude: origin[0] };
+          if (memory) memorySettings = { ...memorySettings, originLatitude: origin2[1], originLongitude: origin2[0] };
           else await supabaseServerRequest("/rest/v1/logistics_settings?id=eq.1", {
             method: "PATCH",
-            body: JSON.stringify({ origin_latitude: origin[1], origin_longitude: origin[0] })
+            body: JSON.stringify({ origin_latitude: origin2[1], origin_longitude: origin2[0] })
           });
         }
         const vehicle = config.vehicles.find((item) => item.id === run.vehicleId);
@@ -3797,7 +4515,7 @@ async function evaluateLogisticsRoute(id) {
           method: "POST",
           headers: { Authorization: key, "Content-Type": "application/json" },
           body: JSON.stringify({
-            coordinates: [origin, destination, origin],
+            coordinates: [origin2, destination, origin2],
             options: { vehicle_type: "hgv", ...Object.keys(restrictions).length ? { profile_params: { restrictions } } : {} }
           }),
           signal: AbortSignal.timeout(16e3)
@@ -3860,7 +4578,7 @@ async function evaluateLogisticsRoute(id) {
     endTimeSource: run.endTimeSource
   });
   else await supabaseServerRequest(`/rest/v1/logistics_runs?id=eq.${encodeURIComponent(String(id))}`, { method: "PATCH", body: JSON.stringify(update) });
-  return { status, reason, distanceM: distance, durationS: duration, geometry, origin, destination, checkedAt: update.route_checked_at };
+  return { status, reason, distanceM: distance, durationS: duration, geometry, origin: origin2, destination, checkedAt: update.route_checked_at };
 }
 var memory, defaultDrivers, defaultVehicles, defaultSettings, memoryDrivers, memoryVehicles, memorySettings, memoryClasses, memoryLocations, memoryTransportCapacities, memoryClientLimits, memoryRuns;
 var init_logistics_store = __esm({
@@ -3902,8 +4620,8 @@ function productLabel2(value) {
   return canonicalProductName(value).trim();
 }
 function treatmentSummary(lines) {
-  const labels = new Set(lines.map((line) => productHeatTreatmentLabel(line.product)).filter(Boolean));
-  return ["Con HT", "Sin HT"].filter((label) => labels.has(label)).join(" y ");
+  const labels2 = new Set(lines.map((line) => productHeatTreatmentLabel(line.product)).filter(Boolean));
+  return ["Con HT", "Sin HT"].filter((label) => labels2.has(label)).join(" y ");
 }
 async function GET(request) {
   const url = new URL(request.url);
@@ -4158,8 +4876,8 @@ async function PATCH2(request) {
     const id = typeof payload.id === "string" || typeof payload.id === "number" ? payload.id : "";
     const input = parseRule(payload);
     if (!id || !input) return Response.json({ error: "Revise la regla y todos sus valores." }, { status: 400 });
-    const rule = await updateProductionRule(id, input);
-    return rule ? Response.json({ rule }) : Response.json({ error: "Regla no encontrada." }, { status: 404 });
+    const rule2 = await updateProductionRule(id, input);
+    return rule2 ? Response.json({ rule: rule2 }) : Response.json({ error: "Regla no encontrada." }, { status: 404 });
   } catch (error) {
     return Response.json({ error: error instanceof Error ? error.message : "No se pudo editar la regla." }, { status: 400 });
   }
@@ -4402,21 +5120,65 @@ var init_route14 = __esm({
   }
 });
 
-// app/api/orders/route.ts
+// app/api/logs/route.ts
 var route_exports15 = {};
 __export(route_exports15, {
-  GET: () => GET10,
+  GET: () => GET10
+});
+function dayStart(value, offset = 0) {
+  if (!value || !isoDate5.test(value)) return void 0;
+  const day = /* @__PURE__ */ new Date(`${value}T03:00:00Z`);
+  if (Number.isNaN(day.getTime())) return void 0;
+  day.setUTCDate(day.getUTCDate() + offset);
+  return day.toISOString();
+}
+async function GET10(request) {
+  if (!currentActor()?.canViewLogs) return Response.json({ error: "Tu usuario no puede ver los registros." }, { status: 403 });
+  const query = new URL(request.url).searchParams;
+  const before = Number(query.get("antes"));
+  const users = await getUsers();
+  const chosen = query.get("usuario")?.slice(0, 80) || void 0;
+  const account = users.find((user) => user.id === chosen);
+  const rows = await listAudit({
+    user: account ? void 0 : chosen,
+    userId: account?.id,
+    kinds: groups[query.get("tipo") ?? ""],
+    from: dayStart(query.get("desde")),
+    to: dayStart(query.get("hasta"), 1),
+    text: query.get("buscar")?.slice(0, 80),
+    before: Number.isInteger(before) && before > 0 ? before : void 0,
+    limit: PAGE + 1
+  });
+  return Response.json({ entries: rows.slice(0, PAGE), more: rows.length > PAGE, users: [...users.map(({ id, name }) => ({ id, name })), ...["Equipo", "Usuario desconocido"].map((name) => ({ id: name, name }))] });
+}
+var PAGE, isoDate5, groups;
+var init_route15 = __esm({
+  "app/api/logs/route.ts"() {
+    "use strict";
+    init_access();
+    init_audit();
+    init_users();
+    PAGE = 50;
+    isoDate5 = /^\d{4}-\d{2}-\d{2}$/;
+    groups = { ingresos: ["login", "logout"], rechazados: ["login_failed"], cambios: ["change"] };
+  }
+});
+
+// app/api/orders/route.ts
+var route_exports16 = {};
+__export(route_exports16, {
+  GET: () => GET11,
   POST: () => POST5
 });
-async function GET10() {
+async function GET11() {
   return Response.json({ orders: (await getOrders()).filter((order) => !isOrderClosed(order)) });
 }
 async function POST5(request) {
   const payload = await request.json();
   const rawLines = Array.isArray(payload.lines) ? payload.lines : payload.clientProductId !== void 0 ? [{ clientProductId: payload.clientProductId, quantity: payload.requested }] : [];
   const lines = rawLines.map((line) => ({ clientProductId: line.clientProductId, quantity: Number(line.quantity) })).filter((line) => (typeof line.clientProductId === "number" || typeof line.clientProductId === "string") && Number.isInteger(line.quantity) && line.quantity > 0);
-  const orderDate = typeof payload.orderDate === "string" && isoDate5.test(payload.orderDate) ? payload.orderDate : "";
-  const plannedDate = typeof payload.plannedDate === "string" && isoDate5.test(payload.plannedDate) ? payload.plannedDate : "";
+  const orderDate = typeof payload.orderDate === "string" && isoDate6.test(payload.orderDate) ? payload.orderDate : "";
+  const plannedDate = typeof payload.plannedDate === "string" && isoDate6.test(payload.plannedDate) ? payload.plannedDate : "";
   const requiredOperations = Array.isArray(payload.requiredOperations) ? payload.requiredOperations.filter((item) => operations3.includes(item)) : [];
   if (!lines.length || !orderDate || !plannedDate) {
     return Response.json({ error: "Cliente, al menos un producto con cantidad, fecha del pedido y fecha de entrega son obligatorios." }, { status: 400 });
@@ -4435,28 +5197,28 @@ async function POST5(request) {
     return Response.json({ error: error instanceof Error ? error.message : "No se pudo crear el pedido." }, { status: 400 });
   }
 }
-var isoDate5, operations3;
-var init_route15 = __esm({
+var isoDate6, operations3;
+var init_route16 = __esm({
   "app/api/orders/route.ts"() {
     "use strict";
     init_store();
     init_data();
-    isoDate5 = /^\d{4}-\d{2}-\d{2}$/;
+    isoDate6 = /^\d{4}-\d{2}-\d{2}$/;
     operations3 = ["assembly", "treatment"];
   }
 });
 
 // app/api/product-levels/route.ts
-var route_exports16 = {};
-__export(route_exports16, {
-  GET: () => GET11,
+var route_exports17 = {};
+__export(route_exports17, {
+  GET: () => GET12,
   PUT: () => PUT6
 });
 async function snapshot() {
   const [levels, products2] = await Promise.all([getProductLevels(), getProducts()]);
   return { levels, usage: countLevelUsage(products2, levels) };
 }
-async function GET11() {
+async function GET12() {
   try {
     return Response.json(await snapshot());
   } catch (error) {
@@ -4476,7 +5238,7 @@ async function PUT6(request) {
     return Response.json({ error: error instanceof Error ? error.message : "No se pudieron guardar los niveles." }, { status: 400 });
   }
 }
-var init_route16 = __esm({
+var init_route17 = __esm({
   "app/api/product-levels/route.ts"() {
     "use strict";
     init_store();
@@ -4517,12 +5279,12 @@ var init_parse = __esm({
 });
 
 // app/api/products/route.ts
-var route_exports17 = {};
-__export(route_exports17, {
-  GET: () => GET12,
+var route_exports18 = {};
+__export(route_exports18, {
+  GET: () => GET13,
   POST: () => POST6
 });
-async function GET12() {
+async function GET13() {
   return Response.json({ products: await getProducts() });
 }
 async function POST6(request) {
@@ -4545,7 +5307,7 @@ async function POST6(request) {
     return Response.json({ error: error instanceof Error ? error.message : "No se pudo crear el producto." }, { status: 400 });
   }
 }
-var init_route17 = __esm({
+var init_route18 = __esm({
   "app/api/products/route.ts"() {
     "use strict";
     init_store();
@@ -4554,12 +5316,12 @@ var init_route17 = __esm({
 });
 
 // app/api/providers/route.ts
-var route_exports18 = {};
-__export(route_exports18, {
-  GET: () => GET13,
+var route_exports19 = {};
+__export(route_exports19, {
+  GET: () => GET14,
   POST: () => POST7
 });
-async function GET13() {
+async function GET14() {
   return Response.json({ providers: await getProviders() });
 }
 async function POST7(request) {
@@ -4577,19 +5339,65 @@ async function POST7(request) {
     );
   }
 }
-var init_route18 = __esm({
+var init_route19 = __esm({
   "app/api/providers/route.ts"() {
     "use strict";
     init_store();
   }
 });
 
-// app/api/stock/movements/adjustments/route.ts
-var route_exports19 = {};
-__export(route_exports19, {
+// app/api/session/route.ts
+var route_exports20 = {};
+__export(route_exports20, {
+  DELETE: () => DELETE2,
+  GET: () => GET15,
   POST: () => POST8
 });
+async function GET15(request) {
+  const person = sessionsEnabled() ? await sessionPerson(request) : null;
+  return Response.json({ required: accessRequired(), person: person ? visible(person) : null }, { headers });
+}
 async function POST8(request) {
+  if (fromOtherSite(request)) return fail("Entr\xE1 desde la p\xE1gina de Operaciones.", 403);
+  if (!sessionsEnabled()) return fail("El acceso no est\xE1 configurado en el servidor.", 503);
+  if (tooManyFailures(request)) return fail("Demasiados intentos. Esper\xE1 15 minutos.", 429);
+  const body = await request.json().catch(() => null);
+  const { person, known } = await personForPassword(typeof body?.username === "string" ? body.username : "", typeof body?.password === "string" ? body.password : "");
+  if (!person) {
+    noteFailure(request);
+    await recordFailedLogin(known, "web");
+    await new Promise((resolve) => setTimeout(resolve, 600));
+    return fail("Usuario o contrase\xF1a incorrectos.", 401);
+  }
+  clearFailures(request);
+  await recordLogin(person, "web");
+  return Response.json({ required: accessRequired(), person: visible(person) }, { headers: { ...headers, "Set-Cookie": sessionCookie(request, person) } });
+}
+async function DELETE2(request) {
+  if (fromOtherSite(request)) return fail("Sal\xED desde la p\xE1gina de Operaciones.", 403);
+  const person = sessionsEnabled() ? await sessionPerson(request) : null;
+  if (person) await recordLogout(person);
+  return Response.json({ ok: true }, { headers: { ...headers, "Set-Cookie": expiredCookie(request) } });
+}
+var headers, fail, visible;
+var init_route20 = __esm({
+  "app/api/session/route.ts"() {
+    "use strict";
+    init_access();
+    init_audit();
+    init_session();
+    headers = { "Cache-Control": "no-store" };
+    fail = (error, status) => Response.json({ error }, { status, headers });
+    visible = (person) => ({ id: person.id, name: person.name, scope: person.scope, canViewLogs: person.canViewLogs });
+  }
+});
+
+// app/api/stock/movements/adjustments/route.ts
+var route_exports21 = {};
+__export(route_exports21, {
+  POST: () => POST9
+});
+async function POST9(request) {
   try {
     const body = await request.json();
     const quantityDelta = Number(body.quantityDelta);
@@ -4601,7 +5409,7 @@ async function POST8(request) {
     return Response.json({ error: error instanceof Error ? error.message : "No se pudo registrar el ajuste." }, { status: 400 });
   }
 }
-var init_route19 = __esm({
+var init_route21 = __esm({
   "app/api/stock/movements/adjustments/route.ts"() {
     "use strict";
     init_store();
@@ -4609,11 +5417,11 @@ var init_route19 = __esm({
 });
 
 // app/api/stock/movements/receipts/route.ts
-var route_exports20 = {};
-__export(route_exports20, {
-  POST: () => POST9
+var route_exports22 = {};
+__export(route_exports22, {
+  POST: () => POST10
 });
-async function POST9(request) {
+async function POST10(request) {
   try {
     const body = await request.json();
     const quantity = Number(body.quantity);
@@ -4629,7 +5437,7 @@ async function POST9(request) {
     return Response.json({ error: error instanceof Error ? error.message : "No se pudo registrar la entrada." }, { status: 400 });
   }
 }
-var init_route20 = __esm({
+var init_route22 = __esm({
   "app/api/stock/movements/receipts/route.ts"() {
     "use strict";
     init_store();
@@ -4637,11 +5445,11 @@ var init_route20 = __esm({
 });
 
 // app/api/stock/summary/route.ts
-var route_exports21 = {};
-__export(route_exports21, {
-  GET: () => GET14
+var route_exports23 = {};
+__export(route_exports23, {
+  GET: () => GET16
 });
-async function GET14(request) {
+async function GET16(request) {
   try {
     const includeOrderCommitments = new URL(request.url).searchParams.get("destinos") === "1";
     return Response.json({ stock: await getStockSummary(includeOrderCommitments) });
@@ -4649,7 +5457,7 @@ async function GET14(request) {
     return Response.json({ error: error instanceof Error ? error.message : "No se pudo cargar el stock." }, { status: 500 });
   }
 }
-var init_route21 = __esm({
+var init_route23 = __esm({
   "app/api/stock/summary/route.ts"() {
     "use strict";
     init_store();
@@ -4657,11 +5465,11 @@ var init_route21 = __esm({
 });
 
 // app/api/treatment/batches/route.ts
-var route_exports22 = {};
-__export(route_exports22, {
-  POST: () => POST10
+var route_exports24 = {};
+__export(route_exports24, {
+  POST: () => POST11
 });
-async function POST10(request) {
+async function POST11(request) {
   try {
     const body = await request.json();
     const input = {
@@ -4682,7 +5490,7 @@ async function POST10(request) {
     return Response.json({ error: error instanceof Error ? error.message : "No se pudo registrar el HT." }, { status: Number.isFinite(status) ? status : 400 });
   }
 }
-var init_route22 = __esm({
+var init_route24 = __esm({
   "app/api/treatment/batches/route.ts"() {
     "use strict";
     init_store();
@@ -4690,18 +5498,18 @@ var init_route22 = __esm({
 });
 
 // app/api/treatment/options/route.ts
-var route_exports23 = {};
-__export(route_exports23, {
-  GET: () => GET15
+var route_exports25 = {};
+__export(route_exports25, {
+  GET: () => GET17
 });
-async function GET15() {
+async function GET17() {
   try {
     return Response.json({ options: await getTreatmentOptions() });
   } catch (error) {
     return Response.json({ error: error instanceof Error ? error.message : "No se pudieron cargar las opciones de HT." }, { status: 500 });
   }
 }
-var init_route23 = __esm({
+var init_route25 = __esm({
   "app/api/treatment/options/route.ts"() {
     "use strict";
     init_store();
@@ -4722,15 +5530,15 @@ var init_drying = __esm({
 });
 
 // app/api/treatment/results/route.ts
-var route_exports24 = {};
-__export(route_exports24, {
-  GET: () => GET16,
-  POST: () => POST11
+var route_exports26 = {};
+__export(route_exports26, {
+  GET: () => GET18,
+  POST: () => POST12
 });
 function validDay(value) {
   return typeof value === "string" && /^\d{4}-\d{2}-\d{2}$/.test(value) && Number.isFinite(parseDryingDay(value).valueOf()) && shiftDryingDay(value, 0) === value;
 }
-async function GET16(request) {
+async function GET18(request) {
   const query = new URL(request.url).searchParams;
   const from = query.get("from");
   const to = query.get("to");
@@ -4743,7 +5551,7 @@ async function GET16(request) {
     return Response.json({ error: error instanceof Error ? error.message : "No se pudieron cargar los resultados de HT." }, { status: 500 });
   }
 }
-async function POST11(request) {
+async function POST12(request) {
   try {
     const body = await request.json();
     const { orderId, orderLineId, date } = body;
@@ -4759,7 +5567,7 @@ async function POST11(request) {
     return Response.json({ error: error instanceof Error ? error.message : "No se pudo registrar el resultado." }, { status: 400 });
   }
 }
-var init_route24 = __esm({
+var init_route26 = __esm({
   "app/api/treatment/results/route.ts"() {
     "use strict";
     init_store();
@@ -4768,11 +5576,11 @@ var init_route24 = __esm({
 });
 
 // app/api/treatment/route.ts
-var route_exports25 = {};
-__export(route_exports25, {
-  GET: () => GET17
+var route_exports27 = {};
+__export(route_exports27, {
+  GET: () => GET19
 });
-async function GET17(request) {
+async function GET19(request) {
   const date = new URL(request.url).searchParams.get("date") ?? new Intl.DateTimeFormat("en-CA", { timeZone: "America/Montevideo" }).format(/* @__PURE__ */ new Date());
   if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) return Response.json({ error: "Indique una fecha v\xE1lida." }, { status: 400 });
   try {
@@ -4781,24 +5589,74 @@ async function GET17(request) {
     return Response.json({ error: error instanceof Error ? error.message : "No se pudo cargar el registro diario." }, { status: 500 });
   }
 }
-var init_route25 = __esm({
+var init_route27 = __esm({
   "app/api/treatment/route.ts"() {
     "use strict";
     init_store();
   }
 });
 
-// app/api/client-product-assets/[id]/content/route.ts
-var route_exports26 = {};
-__export(route_exports26, {
-  GET: () => GET18
+// app/api/users/access.ts
+function accountActor() {
+  const actor = currentActor();
+  return actor && !actor.shared && actor.via === "web" ? actor : null;
+}
+var fail2, visibleUser;
+var init_access2 = __esm({
+  "app/api/users/access.ts"() {
+    "use strict";
+    init_access();
+    fail2 = (error, status) => Response.json({ error }, { status, headers: { "Cache-Control": "no-store" } });
+    visibleUser = ({ id, name, scope, canViewLogs, active, passwordHash }) => ({ id, name, scope, canViewLogs, active, hasPassword: Boolean(passwordHash) });
+  }
 });
-async function GET18(_request, { params }) {
+
+// app/api/users/route.ts
+var route_exports28 = {};
+__export(route_exports28, {
+  GET: () => GET20,
+  POST: () => POST13
+});
+async function GET20() {
+  const actor = accountActor();
+  if (!actor) return fail2("Ingres\xE1 con tu usuario para ver las cuentas.", 403);
+  const users = await getUsers();
+  return Response.json({ users: users.filter((user) => actor.canViewLogs || user.id === actor.id).map(visibleUser) }, { headers: { "Cache-Control": "no-store" } });
+}
+async function POST13(request) {
+  if (!accountActor()?.canViewLogs) return fail2("Tu usuario no puede crear cuentas.", 403);
+  const body = await request.json().catch(() => ({}));
+  try {
+    const user = await createUser({
+      name: typeof body.name === "string" ? body.name : "",
+      password: typeof body.newPassword === "string" ? body.newPassword : "",
+      scope: body.scope === "read" ? "read" : "write",
+      canViewLogs: body.canViewLogs === true
+    });
+    return Response.json({ user: visibleUser(user) }, { status: 201, headers: { "Cache-Control": "no-store" } });
+  } catch (error) {
+    return fail2(error instanceof Error ? error.message : "No se pudo crear el usuario.", 400);
+  }
+}
+var init_route28 = __esm({
+  "app/api/users/route.ts"() {
+    "use strict";
+    init_users();
+    init_access2();
+  }
+});
+
+// app/api/client-product-assets/[id]/content/route.ts
+var route_exports29 = {};
+__export(route_exports29, {
+  GET: () => GET21
+});
+async function GET21(_request, { params }) {
   const { id } = await params;
   const content = getMemoryClientProductAssetContent(id);
   return content ? new Response(content.bytes, { headers: { "content-type": content.mimeType, "cache-control": "private, max-age=60" } }) : Response.json({ error: "Archivo no encontrado." }, { status: 404 });
 }
-var init_route26 = __esm({
+var init_route29 = __esm({
   "app/api/client-product-assets/[id]/content/route.ts"() {
     "use strict";
     init_store();
@@ -4806,15 +5664,15 @@ var init_route26 = __esm({
 });
 
 // app/api/client-product-assets/[id]/route.ts
-var route_exports27 = {};
-__export(route_exports27, {
-  DELETE: () => DELETE2
+var route_exports30 = {};
+__export(route_exports30, {
+  DELETE: () => DELETE3
 });
-async function DELETE2(_request, { params }) {
+async function DELETE3(_request, { params }) {
   const { id } = await params;
   return await softDeleteClientProductAsset(id) ? new Response(null, { status: 204 }) : Response.json({ error: "Archivo no encontrado." }, { status: 404 });
 }
-var init_route27 = __esm({
+var init_route30 = __esm({
   "app/api/client-product-assets/[id]/route.ts"() {
     "use strict";
     init_store();
@@ -4822,16 +5680,16 @@ var init_route27 = __esm({
 });
 
 // app/api/client-product-assets/[id]/signed-url/route.ts
-var route_exports28 = {};
-__export(route_exports28, {
-  POST: () => POST12
+var route_exports31 = {};
+__export(route_exports31, {
+  POST: () => POST14
 });
-async function POST12(_request, { params }) {
+async function POST14(_request, { params }) {
   const { id } = await params;
   const url = await getClientProductAssetUrl(id);
   return url ? Response.json({ url }) : Response.json({ error: "Archivo no encontrado." }, { status: 404 });
 }
-var init_route28 = __esm({
+var init_route31 = __esm({
   "app/api/client-product-assets/[id]/signed-url/route.ts"() {
     "use strict";
     init_store();
@@ -4839,11 +5697,11 @@ var init_route28 = __esm({
 });
 
 // app/api/client-products/[id]/assets/route.ts
-var route_exports29 = {};
-__export(route_exports29, {
-  POST: () => POST13
+var route_exports32 = {};
+__export(route_exports32, {
+  POST: () => POST15
 });
-async function POST13(request, { params }) {
+async function POST15(request, { params }) {
   const { id } = await params;
   try {
     const form2 = await request.formData();
@@ -4856,7 +5714,7 @@ async function POST13(request, { params }) {
     return Response.json({ error: error instanceof Error ? error.message : "No se pudo cargar el archivo." }, { status });
   }
 }
-var init_route29 = __esm({
+var init_route32 = __esm({
   "app/api/client-products/[id]/assets/route.ts"() {
     "use strict";
     init_store();
@@ -4864,8 +5722,8 @@ var init_route29 = __esm({
 });
 
 // app/api/client-products/[id]/route.ts
-var route_exports30 = {};
-__export(route_exports30, {
+var route_exports33 = {};
+__export(route_exports33, {
   PATCH: () => PATCH4
 });
 async function PATCH4(request, { params }) {
@@ -4883,7 +5741,7 @@ async function PATCH4(request, { params }) {
     return Response.json({ error: error instanceof Error ? error.message : "No se pudo actualizar." }, { status });
   }
 }
-var init_route30 = __esm({
+var init_route33 = __esm({
   "app/api/client-products/[id]/route.ts"() {
     "use strict";
     init_store();
@@ -4891,20 +5749,20 @@ var init_route30 = __esm({
 });
 
 // app/api/clients/[clientId]/products/route.ts
-var route_exports31 = {};
-__export(route_exports31, {
-  GET: () => GET19,
-  POST: () => POST14
+var route_exports34 = {};
+__export(route_exports34, {
+  GET: () => GET22,
+  POST: () => POST16
 });
 function statusOf(error) {
   return typeof error === "object" && error && "status" in error && typeof error.status === "number" ? error.status : 400;
 }
-async function GET19(request, { params }) {
+async function GET22(request, { params }) {
   const { clientId } = await params;
   const activeOnly = new URL(request.url).searchParams.get("active") === "true";
   return Response.json({ products: await getClientProductOptions(clientId, activeOnly) });
 }
-async function POST14(request, { params }) {
+async function POST16(request, { params }) {
   const { clientId } = await params;
   try {
     const body = await request.json();
@@ -4918,7 +5776,7 @@ async function POST14(request, { params }) {
     return Response.json({ error: error instanceof Error ? error.message : "No se pudo habilitar el producto." }, { status: statusOf(error) });
   }
 }
-var init_route31 = __esm({
+var init_route34 = __esm({
   "app/api/clients/[clientId]/products/route.ts"() {
     "use strict";
     init_store();
@@ -4926,13 +5784,13 @@ var init_route31 = __esm({
 });
 
 // app/api/clients/[clientId]/route.ts
-var route_exports32 = {};
-__export(route_exports32, {
-  DELETE: () => DELETE3,
-  GET: () => GET20,
+var route_exports35 = {};
+__export(route_exports35, {
+  DELETE: () => DELETE4,
+  GET: () => GET23,
   PATCH: () => PATCH5
 });
-async function GET20(_request, { params }) {
+async function GET23(_request, { params }) {
   const { clientId } = await params;
   const detail = await getClientDetail(clientId);
   return detail ? Response.json(detail) : Response.json({ error: "Cliente no encontrado." }, { status: 404 });
@@ -4947,7 +5805,7 @@ async function PATCH5(request, { params }) {
     return Response.json({ error: error instanceof Error ? error.message : "No se pudo actualizar el cliente." }, { status: 400 });
   }
 }
-async function DELETE3(_request, { params }) {
+async function DELETE4(_request, { params }) {
   const { clientId } = await params;
   try {
     await deleteClient(clientId);
@@ -4956,7 +5814,7 @@ async function DELETE3(_request, { params }) {
     return Response.json({ error: error instanceof Error ? error.message : "No se pudo eliminar el cliente." }, { status: 400 });
   }
 }
-var init_route32 = __esm({
+var init_route35 = __esm({
   "app/api/clients/[clientId]/route.ts"() {
     "use strict";
     init_store();
@@ -4964,18 +5822,18 @@ var init_route32 = __esm({
 });
 
 // app/api/logistics/routes/[id]/route.ts
-var route_exports33 = {};
-__export(route_exports33, {
-  POST: () => POST15
+var route_exports36 = {};
+__export(route_exports36, {
+  POST: () => POST17
 });
-async function POST15(_request, context) {
+async function POST17(_request, context) {
   try {
     return Response.json(await evaluateLogisticsRoute((await context.params).id));
   } catch (error) {
     return Response.json({ error: error instanceof Error ? error.message : "No se pudo calcular la ruta." }, { status: 400 });
   }
 }
-var init_route33 = __esm({
+var init_route36 = __esm({
   "app/api/logistics/routes/[id]/route.ts"() {
     "use strict";
     init_logistics_store();
@@ -4983,14 +5841,14 @@ var init_route33 = __esm({
 });
 
 // app/api/order-lines/[id]/production-allocations/route.ts
-var route_exports34 = {};
-__export(route_exports34, {
+var route_exports37 = {};
+__export(route_exports37, {
   PUT: () => PUT7
 });
 async function PUT7(request, context) {
   const payload = await request.json();
   const allocations = Array.isArray(payload.allocations) ? payload.allocations.map((item) => ({ resourceId: typeof item.resourceId === "string" ? item.resourceId : void 0, plannedDate: typeof item.plannedDate === "string" ? item.plannedDate : "", plannedQuantity: Number(item.plannedQuantity), status: statuses.includes(item.status) ? item.status : "draft", note: typeof item.note === "string" ? item.note : void 0 })) : [];
-  if (allocations.some((item) => !isoDate6.test(item.plannedDate) || !Number.isInteger(item.plannedQuantity) || item.plannedQuantity <= 0)) return Response.json({ error: "Revise fechas y cantidades." }, { status: 400 });
+  if (allocations.some((item) => !isoDate7.test(item.plannedDate) || !Number.isInteger(item.plannedQuantity) || item.plannedQuantity <= 0)) return Response.json({ error: "Revise fechas y cantidades." }, { status: 400 });
   try {
     const line = await replaceProductionAllocations((await context.params).id, allocations);
     return line ? Response.json({ line }) : Response.json({ error: "L\xEDnea no encontrada." }, { status: 404 });
@@ -4998,28 +5856,28 @@ async function PUT7(request, context) {
     return Response.json({ error: error instanceof Error ? error.message : "No se pudo guardar la producci\xF3n." }, { status: 400 });
   }
 }
-var isoDate6, statuses;
-var init_route34 = __esm({
+var isoDate7, statuses;
+var init_route37 = __esm({
   "app/api/order-lines/[id]/production-allocations/route.ts"() {
     "use strict";
     init_store();
-    isoDate6 = /^\d{4}-\d{2}-\d{2}$/;
+    isoDate7 = /^\d{4}-\d{2}-\d{2}$/;
     statuses = ["draft"];
   }
 });
 
 // app/api/orders/[id]/drying/route.ts
-var route_exports35 = {};
-__export(route_exports35, {
-  POST: () => POST16
+var route_exports38 = {};
+__export(route_exports38, {
+  POST: () => POST18
 });
-async function POST16(request, { params }) {
+async function POST18(request, { params }) {
   const payload = await request.json();
-  const startDate = typeof payload.startDate === "string" && isoDate7.test(payload.startDate) ? payload.startDate : "";
-  const endDate = typeof payload.endDate === "string" && isoDate7.test(payload.endDate) ? payload.endDate : void 0;
+  const startDate = typeof payload.startDate === "string" && isoDate8.test(payload.startDate) ? payload.startDate : "";
+  const endDate = typeof payload.endDate === "string" && isoDate8.test(payload.endDate) ? payload.endDate : void 0;
   const allocations = Array.isArray(payload.allocations) ? payload.allocations.flatMap((item) => {
     const row = item;
-    return typeof row.orderLineId === "string" && typeof row.date === "string" && isoDate7.test(row.date) && typeof row.quantity === "number" && Number.isInteger(row.quantity) && row.quantity > 0 ? [{ orderLineId: row.orderLineId, date: row.date, quantity: row.quantity }] : [];
+    return typeof row.orderLineId === "string" && typeof row.date === "string" && isoDate8.test(row.date) && typeof row.quantity === "number" && Number.isInteger(row.quantity) && row.quantity > 0 ? [{ orderLineId: row.orderLineId, date: row.date, quantity: row.quantity }] : [];
   }) : void 0;
   if (!startDate && !allocations?.length) return Response.json({ error: "Indic\xE1 la fecha de inicio del secado." }, { status: 400 });
   try {
@@ -5029,25 +5887,25 @@ async function POST16(request, { params }) {
     return Response.json({ error: error instanceof Error ? error.message : "No se pudo programar el secado." }, { status: 400 });
   }
 }
-var isoDate7;
-var init_route35 = __esm({
+var isoDate8;
+var init_route38 = __esm({
   "app/api/orders/[id]/drying/route.ts"() {
     "use strict";
     init_store();
-    isoDate7 = /^\d{4}-\d{2}-\d{2}$/;
+    isoDate8 = /^\d{4}-\d{2}-\d{2}$/;
   }
 });
 
 // app/api/orders/[id]/history/route.ts
-var route_exports36 = {};
-__export(route_exports36, {
-  GET: () => GET21
+var route_exports39 = {};
+__export(route_exports39, {
+  GET: () => GET24
 });
-async function GET21(_request, context) {
+async function GET24(_request, context) {
   const { id } = await context.params;
   return Response.json({ history: await getOrderHistory(id) });
 }
-var init_route36 = __esm({
+var init_route39 = __esm({
   "app/api/orders/[id]/history/route.ts"() {
     "use strict";
     init_store();
@@ -5055,11 +5913,11 @@ var init_route36 = __esm({
 });
 
 // app/api/orders/[id]/production-plan/route.ts
-var route_exports37 = {};
-__export(route_exports37, {
-  POST: () => POST17
+var route_exports40 = {};
+__export(route_exports40, {
+  POST: () => POST19
 });
-async function POST17(request, { params }) {
+async function POST19(request, { params }) {
   const payload = await request.json();
   const allocations = Array.isArray(payload.allocations) ? payload.allocations.map((item) => ({ orderLineId: String(item.orderLineId ?? ""), resourceId: String(item.resourceId ?? ""), plannedDate: String(item.plannedDate ?? ""), plannedQuantity: Number(item.plannedQuantity) })) : [];
   try {
@@ -5069,7 +5927,7 @@ async function POST17(request, { params }) {
     return Response.json({ error: error instanceof Error ? error.message : "No se pudo guardar la planificaci\xF3n." }, { status: 400 });
   }
 }
-var init_route37 = __esm({
+var init_route40 = __esm({
   "app/api/orders/[id]/production-plan/route.ts"() {
     "use strict";
     init_store();
@@ -5077,13 +5935,13 @@ var init_route37 = __esm({
 });
 
 // app/api/orders/[id]/route.ts
-var route_exports38 = {};
-__export(route_exports38, {
-  DELETE: () => DELETE4,
-  GET: () => GET22,
+var route_exports41 = {};
+__export(route_exports41, {
+  DELETE: () => DELETE5,
+  GET: () => GET25,
   PATCH: () => PATCH6
 });
-async function GET22(_request, context) {
+async function GET25(_request, context) {
   const order = await getOrderDetail((await context.params).id);
   return order ? Response.json({ order }) : Response.json({ error: "Pedido no encontrado." }, { status: 404 });
 }
@@ -5119,7 +5977,7 @@ async function PATCH6(request, context) {
     return Response.json({ error: error instanceof Error ? error.message : "No se pudo actualizar el pedido." }, { status: 400 });
   }
 }
-async function DELETE4(_request, context) {
+async function DELETE5(_request, context) {
   const { id } = await context.params;
   try {
     await deleteOrder(id);
@@ -5129,7 +5987,7 @@ async function DELETE4(_request, context) {
     return Response.json({ error: message }, { status: message === "Pedido no encontrado." ? 404 : 409 });
   }
 }
-var init_route38 = __esm({
+var init_route41 = __esm({
   "app/api/orders/[id]/route.ts"() {
     "use strict";
     init_store();
@@ -5137,11 +5995,11 @@ var init_route38 = __esm({
 });
 
 // app/api/orders/[id]/shipments/route.ts
-var route_exports39 = {};
-__export(route_exports39, {
-  POST: () => POST18
+var route_exports42 = {};
+__export(route_exports42, {
+  POST: () => POST20
 });
-async function POST18(request, context) {
+async function POST20(request, context) {
   const payload = await request.json();
   const lines = Array.isArray(payload.lines) ? payload.lines.map((item) => item).map((item) => ({ orderLineId: String(item.orderLineId ?? ""), plannedQuantity: Number(item.plannedQuantity) })) : [];
   const transportSource = payload.transportSource === "external" ? "external" : "internal";
@@ -5153,7 +6011,7 @@ async function POST18(request, context) {
     return Response.json({ error: error instanceof Error ? error.message : "No se pudo crear el viaje." }, { status: 400 });
   }
 }
-var init_route39 = __esm({
+var init_route42 = __esm({
   "app/api/orders/[id]/shipments/route.ts"() {
     "use strict";
     init_store();
@@ -5161,11 +6019,11 @@ var init_route39 = __esm({
 });
 
 // app/api/orders/[id]/transport/route.ts
-var route_exports40 = {};
-__export(route_exports40, {
-  POST: () => POST19
+var route_exports43 = {};
+__export(route_exports43, {
+  POST: () => POST21
 });
-async function POST19(request, { params }) {
+async function POST21(request, { params }) {
   const payload = await request.json();
   const source = payload.source === "internal" || payload.source === "external" ? payload.source : void 0;
   const providerId = typeof payload.providerId === "string" ? payload.providerId : void 0;
@@ -5178,7 +6036,7 @@ async function POST19(request, { params }) {
     return Response.json({ error: error instanceof Error ? error.message : "No se pudo asignar el transporte." }, { status: 400 });
   }
 }
-var init_route40 = __esm({
+var init_route43 = __esm({
   "app/api/orders/[id]/transport/route.ts"() {
     "use strict";
     init_store();
@@ -5186,11 +6044,11 @@ var init_route40 = __esm({
 });
 
 // app/api/orders/[id]/updates/route.ts
-var route_exports41 = {};
-__export(route_exports41, {
-  POST: () => POST20
+var route_exports44 = {};
+__export(route_exports44, {
+  POST: () => POST22
 });
-async function POST20(request, { params }) {
+async function POST22(request, { params }) {
   const { id } = await params;
   const payload = await request.json();
   const kind = payload.kind;
@@ -5225,7 +6083,7 @@ async function POST20(request, { params }) {
   }
 }
 var updateKinds;
-var init_route41 = __esm({
+var init_route44 = __esm({
   "app/api/orders/[id]/updates/route.ts"() {
     "use strict";
     init_store();
@@ -5234,11 +6092,11 @@ var init_route41 = __esm({
 });
 
 // app/api/production-allocations/[id]/complete/route.ts
-var route_exports42 = {};
-__export(route_exports42, {
-  POST: () => POST21
+var route_exports45 = {};
+__export(route_exports45, {
+  POST: () => POST23
 });
-async function POST21(request, context) {
+async function POST23(request, context) {
   try {
     const { id } = await context.params;
     const payload = await request.json();
@@ -5251,7 +6109,7 @@ async function POST21(request, context) {
     return Response.json({ error: error instanceof Error ? error.message : "No se pudo completar la asignaci\xF3n." }, { status: 400 });
   }
 }
-var init_route42 = __esm({
+var init_route45 = __esm({
   "app/api/production-allocations/[id]/complete/route.ts"() {
     "use strict";
     init_store();
@@ -5259,11 +6117,11 @@ var init_route42 = __esm({
 });
 
 // app/api/production-allocations/[id]/confirm/route.ts
-var route_exports43 = {};
-__export(route_exports43, {
-  POST: () => POST22
+var route_exports46 = {};
+__export(route_exports46, {
+  POST: () => POST24
 });
-async function POST22(request, context) {
+async function POST24(request, context) {
   try {
     const { id } = await context.params;
     const payload = await request.json();
@@ -5277,7 +6135,7 @@ async function POST22(request, context) {
     return Response.json({ error: error instanceof Error ? error.message : "No se pudo confirmar la asignaci\xF3n." }, { status: 400 });
   }
 }
-var init_route43 = __esm({
+var init_route46 = __esm({
   "app/api/production-allocations/[id]/confirm/route.ts"() {
     "use strict";
     init_store();
@@ -5285,8 +6143,8 @@ var init_route43 = __esm({
 });
 
 // app/api/production-allocations/[id]/move/route.ts
-var route_exports44 = {};
-__export(route_exports44, {
+var route_exports47 = {};
+__export(route_exports47, {
   PATCH: () => PATCH7
 });
 async function PATCH7(request, context) {
@@ -5299,7 +6157,7 @@ async function PATCH7(request, context) {
     return Response.json({ error: error instanceof Error ? error.message : "No se pudo mover la asignaci\xF3n." }, { status: 400 });
   }
 }
-var init_route44 = __esm({
+var init_route47 = __esm({
   "app/api/production-allocations/[id]/move/route.ts"() {
     "use strict";
     init_store();
@@ -5307,11 +6165,11 @@ var init_route44 = __esm({
 });
 
 // app/api/production-allocations/[id]/result/route.ts
-var route_exports45 = {};
-__export(route_exports45, {
-  POST: () => POST23
+var route_exports48 = {};
+__export(route_exports48, {
+  POST: () => POST25
 });
-async function POST23(request, context) {
+async function POST25(request, context) {
   try {
     const { id } = await context.params;
     const payload = await request.json();
@@ -5326,7 +6184,7 @@ async function POST23(request, context) {
     return Response.json({ error: error instanceof Error ? error.message : "No se pudo registrar la producci\xF3n." }, { status: 400 });
   }
 }
-var init_route45 = __esm({
+var init_route48 = __esm({
   "app/api/production-allocations/[id]/result/route.ts"() {
     "use strict";
     init_store();
@@ -5334,9 +6192,9 @@ var init_route45 = __esm({
 });
 
 // app/api/products/[id]/route.ts
-var route_exports46 = {};
-__export(route_exports46, {
-  DELETE: () => DELETE5,
+var route_exports49 = {};
+__export(route_exports49, {
+  DELETE: () => DELETE6,
   PATCH: () => PATCH8
 });
 async function PATCH8(request, { params }) {
@@ -5361,7 +6219,7 @@ async function PATCH8(request, { params }) {
     return Response.json({ error: error instanceof Error ? error.message : "No se pudo actualizar el producto." }, { status: 400 });
   }
 }
-async function DELETE5(_, { params }) {
+async function DELETE6(_, { params }) {
   try {
     const { id } = await params;
     await deleteProduct(id);
@@ -5370,7 +6228,7 @@ async function DELETE5(_, { params }) {
     return Response.json({ error: error instanceof Error ? error.message : "No se pudo eliminar el producto." }, { status: 409 });
   }
 }
-var init_route46 = __esm({
+var init_route49 = __esm({
   "app/api/products/[id]/route.ts"() {
     "use strict";
     init_store();
@@ -5379,9 +6237,9 @@ var init_route46 = __esm({
 });
 
 // app/api/providers/[id]/route.ts
-var route_exports47 = {};
-__export(route_exports47, {
-  DELETE: () => DELETE6,
+var route_exports50 = {};
+__export(route_exports50, {
+  DELETE: () => DELETE7,
   PATCH: () => PATCH9
 });
 async function PATCH9(request, { params }) {
@@ -5408,7 +6266,7 @@ async function PATCH9(request, { params }) {
     );
   }
 }
-async function DELETE6(_, { params }) {
+async function DELETE7(_, { params }) {
   try {
     const { id } = await params;
     await deleteProvider(id);
@@ -5421,7 +6279,7 @@ async function DELETE6(_, { params }) {
   }
 }
 var validProviderTypes;
-var init_route47 = __esm({
+var init_route50 = __esm({
   "app/api/providers/[id]/route.ts"() {
     "use strict";
     init_store();
@@ -5430,11 +6288,11 @@ var init_route47 = __esm({
 });
 
 // app/api/shipments/[id]/reschedule/route.ts
-var route_exports48 = {};
-__export(route_exports48, {
-  POST: () => POST24
+var route_exports51 = {};
+__export(route_exports51, {
+  POST: () => POST26
 });
-async function POST24(request, context) {
+async function POST26(request, context) {
   const payload = await request.json();
   if (typeof payload.newDate !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(payload.newDate) || !reasons.includes(payload.reason)) return Response.json({ error: "Fecha y motivo son obligatorios." }, { status: 400 });
   try {
@@ -5445,7 +6303,7 @@ async function POST24(request, context) {
   }
 }
 var reasons;
-var init_route48 = __esm({
+var init_route51 = __esm({
   "app/api/shipments/[id]/reschedule/route.ts"() {
     "use strict";
     init_store();
@@ -5454,8 +6312,8 @@ var init_route48 = __esm({
 });
 
 // app/api/shipments/[id]/route.ts
-var route_exports49 = {};
-__export(route_exports49, {
+var route_exports52 = {};
+__export(route_exports52, {
   PATCH: () => PATCH10
 });
 async function PATCH10(request, context) {
@@ -5469,7 +6327,7 @@ async function PATCH10(request, context) {
     return Response.json({ error: error instanceof Error ? error.message : "No se pudo editar el viaje." }, { status: 400 });
   }
 }
-var init_route49 = __esm({
+var init_route52 = __esm({
   "app/api/shipments/[id]/route.ts"() {
     "use strict";
     init_store();
@@ -5477,11 +6335,11 @@ var init_route49 = __esm({
 });
 
 // app/api/shipments/[id]/transition/route.ts
-var route_exports50 = {};
-__export(route_exports50, {
-  POST: () => POST25
+var route_exports53 = {};
+__export(route_exports53, {
+  POST: () => POST27
 });
-async function POST25(request, context) {
+async function POST27(request, context) {
   const payload = await request.json();
   if (!statuses2.includes(payload.nextStatus)) return Response.json({ error: "Estado de viaje inv\xE1lido." }, { status: 400 });
   try {
@@ -5500,7 +6358,7 @@ async function POST25(request, context) {
   }
 }
 var statuses2;
-var init_route50 = __esm({
+var init_route53 = __esm({
   "app/api/shipments/[id]/transition/route.ts"() {
     "use strict";
     init_store();
@@ -5510,11 +6368,11 @@ var init_route50 = __esm({
 });
 
 // app/api/stock/[productId]/route.ts
-var route_exports51 = {};
-__export(route_exports51, {
-  GET: () => GET23
+var route_exports54 = {};
+__export(route_exports54, {
+  GET: () => GET26
 });
-async function GET23(_, { params }) {
+async function GET26(_, { params }) {
   try {
     const stock = await getStockDetail((await params).productId);
     return stock ? Response.json({ stock }) : Response.json({ error: "Producto no encontrado." }, { status: 404 });
@@ -5522,7 +6380,7 @@ async function GET23(_, { params }) {
     return Response.json({ error: error instanceof Error ? error.message : "No se pudo cargar el producto." }, { status: 500 });
   }
 }
-var init_route51 = __esm({
+var init_route54 = __esm({
   "app/api/stock/[productId]/route.ts"() {
     "use strict";
     init_store();
@@ -5530,11 +6388,11 @@ var init_route51 = __esm({
 });
 
 // app/api/stock/movements/[id]/reverse/route.ts
-var route_exports52 = {};
-__export(route_exports52, {
-  POST: () => POST26
+var route_exports55 = {};
+__export(route_exports55, {
+  POST: () => POST28
 });
-async function POST26(request, { params }) {
+async function POST28(request, { params }) {
   try {
     const body = await request.json();
     const occurredAt = typeof body.occurredAt === "string" ? body.occurredAt : "";
@@ -5546,7 +6404,7 @@ async function POST26(request, { params }) {
     return Response.json({ error: error instanceof Error ? error.message : "No se pudo revertir el movimiento." }, { status: 400 });
   }
 }
-var init_route52 = __esm({
+var init_route55 = __esm({
   "app/api/stock/movements/[id]/reverse/route.ts"() {
     "use strict";
     init_store();
@@ -5554,11 +6412,11 @@ var init_route52 = __esm({
 });
 
 // app/api/treatment/batches/[id]/reverse/route.ts
-var route_exports53 = {};
-__export(route_exports53, {
-  POST: () => POST27
+var route_exports56 = {};
+__export(route_exports56, {
+  POST: () => POST29
 });
-async function POST27(request, context) {
+async function POST29(request, context) {
   try {
     const body = await request.json();
     const performedAt = typeof body.performedAt === "string" ? body.performedAt : "";
@@ -5570,7 +6428,7 @@ async function POST27(request, context) {
     return Response.json({ error: error instanceof Error ? error.message : "No se pudo revertir el lote." }, { status: 400 });
   }
 }
-var init_route53 = __esm({
+var init_route56 = __esm({
   "app/api/treatment/batches/[id]/reverse/route.ts"() {
     "use strict";
     init_store();
@@ -5578,11 +6436,11 @@ var init_route53 = __esm({
 });
 
 // app/api/treatment/batches/[id]/route.ts
-var route_exports54 = {};
-__export(route_exports54, {
-  GET: () => GET24
+var route_exports57 = {};
+__export(route_exports57, {
+  GET: () => GET27
 });
-async function GET24(_request, context) {
+async function GET27(_request, context) {
   try {
     const batch = await getTreatmentBatchDetail((await context.params).id);
     return batch ? Response.json({ batch }) : Response.json({ error: "Lote no encontrado." }, { status: 404 });
@@ -5590,145 +6448,63 @@ async function GET24(_request, context) {
     return Response.json({ error: error instanceof Error ? error.message : "No se pudo cargar el lote." }, { status: 500 });
   }
 }
-var init_route54 = __esm({
+var init_route57 = __esm({
   "app/api/treatment/batches/[id]/route.ts"() {
     "use strict";
     init_store();
   }
 });
 
-// app/oauth/core.ts
-import { createHash, createHmac, timingSafeEqual } from "node:crypto";
-function secret() {
-  const base = process.env.MCP_TOKEN?.trim() || process.env.MCP_READ_TOKEN?.trim();
-  return base ? createHmac("sha256", "oauth-v1").update(base).digest() : null;
-}
-function oauthEnabled() {
-  return secret() !== null;
-}
-function sign(payload, lifetimeSeconds) {
-  const key = secret();
-  if (!key) throw new Error("OAuth no est\xE1 habilitado.");
-  const body = b64(JSON.stringify(lifetimeSeconds ? { ...payload, exp: now() + lifetimeSeconds } : payload));
-  return `${body}.${b64(createHmac("sha256", key).update(body).digest())}`;
-}
-function verify(token, type) {
-  const key = secret();
-  const [body, signature] = token.split(".");
-  if (!key || !body || !signature) return null;
-  const expected = createHmac("sha256", key).update(body).digest();
-  const received = Buffer.from(signature, "base64url");
-  if (received.length !== expected.length || !timingSafeEqual(received, expected)) return null;
+// app/api/users/[id]/route.ts
+var route_exports58 = {};
+__export(route_exports58, {
+  PATCH: () => PATCH11
+});
+async function PATCH11(request, context) {
+  const actor = accountActor();
+  if (!actor) return fail2("Ingres\xE1 con tu usuario para cambiar cuentas.", 403);
+  const { id } = await context.params;
+  const own = id === actor.id;
+  if (!own && !actor.canViewLogs) return fail2("S\xF3lo pod\xE9s cambiar tu propia cuenta.", 403);
+  const body = await request.json().catch(() => ({}));
+  const changesAccess = body.active !== void 0 || body.canViewLogs !== void 0 || body.scope !== void 0;
+  if (own && changesAccess) return fail2("No pod\xE9s cambiar tu propio acceso. Ped\xEDselo a otro administrador.", 403);
+  const newPassword = typeof body.newPassword === "string" ? body.newPassword : void 0;
   try {
-    const payload = JSON.parse(Buffer.from(body, "base64url").toString("utf8"));
-    if (payload.t !== type) return null;
-    if (typeof payload.exp === "number" && payload.exp < now()) return null;
-    return payload;
-  } catch {
-    return null;
+    if (own && newPassword !== void 0) {
+      if (tooManyFailures(request)) return fail2("Demasiados intentos. Esper\xE1 15 minutos.", 429);
+      const { person } = await personForPassword(id, typeof body.currentPassword === "string" ? body.currentPassword : "");
+      if (person?.id !== id) {
+        noteFailure(request);
+        return fail2("La contrase\xF1a actual no es correcta.", 400);
+      }
+      clearFailures(request);
+    }
+    const user = await updateUser(id, {
+      name: typeof body.name === "string" ? body.name : void 0,
+      password: newPassword,
+      active: typeof body.active === "boolean" ? body.active : void 0,
+      canViewLogs: typeof body.canViewLogs === "boolean" ? body.canViewLogs : void 0,
+      scope: body.scope === "read" || body.scope === "write" ? body.scope : void 0
+    });
+    if (!user) return fail2("El usuario no existe.", 404);
+    const headers2 = { "Cache-Control": "no-store" };
+    if (own && newPassword !== void 0) {
+      const { person } = await personForPassword(id, newPassword);
+      if (person) headers2["Set-Cookie"] = sessionCookie(request, person);
+    }
+    return Response.json({ user: visibleUser(user) }, { headers: headers2 });
+  } catch (error) {
+    return fail2(error instanceof Error ? error.message : "No se pudo guardar el usuario.", 400);
   }
 }
-function issueTokens(scope, clientId) {
-  return {
-    access_token: sign({ t: "access", scope }, ACCESS_SECONDS),
-    token_type: "Bearer",
-    expires_in: ACCESS_SECONDS,
-    refresh_token: sign({ t: "refresh", scope, cid: clientId }, REFRESH_SECONDS),
-    scope: "mcp"
-  };
-}
-function same(a, b) {
-  if (!a || !b) return false;
-  const left = Buffer.from(a), right = Buffer.from(b);
-  return left.length === right.length && timingSafeEqual(left, right);
-}
-function accessForCode(code) {
-  const typed = code.trim();
-  if (same(typed, process.env.MCP_PASSWORD?.trim()) || same(typed, process.env.MCP_TOKEN?.trim())) return "write";
-  if (same(typed, process.env.MCP_READ_TOKEN?.trim())) return "read";
-  return null;
-}
-function accessForBearer(sent) {
-  if (!sent) return null;
-  if (same(sent, process.env.MCP_TOKEN?.trim())) return "write";
-  if (same(sent, process.env.MCP_READ_TOKEN?.trim())) return "read";
-  const access = verify(sent, "access");
-  return access?.scope === "write" ? "write" : access?.scope === "read" ? "read" : null;
-}
-function trustedHost(uri) {
-  try {
-    const url = new URL(uri);
-    if (url.protocol !== "https:" || url.hash) return void 0;
-    return TRUSTED_HOSTS.find(({ host }) => url.hostname === host || url.hostname.endsWith(`.${host}`));
-  } catch {
-    return void 0;
-  }
-}
-function resolveClient(clientId, redirect) {
-  if (!clientId || clientId.length > 300) return null;
-  const registered = verify(clientId, "client");
-  if (registered) return { name: String(registered.name ?? "Claude"), uris: registered.uris };
-  const trusted = trustedHost(redirect);
-  return trusted ? { name: trusted.name, uris: [redirect] } : null;
-}
-function clientIdFrom(request, params) {
-  if (params.client_id) return params.client_id;
-  const basic = /^Basic\s+(.+)$/i.exec(request.headers.get("authorization") ?? "")?.[1];
-  return basic ? Buffer.from(basic, "base64").toString("utf8").split(":")[0] : "";
-}
-function pkceMatches(verifier, challenge) {
-  return same(createHash("sha256").update(verifier).digest("base64url"), challenge);
-}
-function allowedRedirect(uri) {
-  try {
-    const url = new URL(uri);
-    if (url.hash) return false;
-    if (url.protocol === "https:") return true;
-    return url.protocol === "http:" && ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname);
-  } catch {
-    return false;
-  }
-}
-function publicOrigin(request) {
-  const configured = process.env.PUBLIC_URL?.trim().replace(/\/$/, "");
-  if (configured) return configured;
-  const host = request.headers.get("x-forwarded-host") ?? request.headers.get("host") ?? new URL(request.url).host;
-  const local = /^(localhost|127\.0\.0\.1|\[::1\])(:|$)/.test(host);
-  const protocol = request.headers.get("x-forwarded-proto")?.split(",")[0]?.trim() ?? (local ? "http" : "https");
-  return `${protocol}://${host}`;
-}
-function json(body, status = 200, extra = {}) {
-  return Response.json(body, { status, headers: { ...oauthCors, "Cache-Control": "no-store", ...extra } });
-}
-function oauthError(error, description, status = 400) {
-  return json({ error, error_description: description }, status);
-}
-async function readParams(request) {
-  const type = request.headers.get("content-type") ?? "";
-  const raw = type.includes("application/json") ? await request.json().catch(() => ({})) : Object.fromEntries(new URLSearchParams(await request.text()));
-  return Object.fromEntries(Object.entries(raw).filter(([, value]) => typeof value === "string"));
-}
-var ACCESS_SECONDS, REFRESH_SECONDS, CODE_SECONDS, b64, now, TRUSTED_HOSTS, oauthCors;
-var init_core = __esm({
-  "app/oauth/core.ts"() {
+var init_route58 = __esm({
+  "app/api/users/[id]/route.ts"() {
     "use strict";
-    ACCESS_SECONDS = 12 * 3600;
-    REFRESH_SECONDS = 90 * 24 * 3600;
-    CODE_SECONDS = 300;
-    b64 = (value) => Buffer.from(value).toString("base64url");
-    now = () => Math.floor(Date.now() / 1e3);
-    TRUSTED_HOSTS = [
-      { host: "chatgpt.com", name: "ChatGPT" },
-      { host: "chat.openai.com", name: "ChatGPT" },
-      { host: "openai.com", name: "ChatGPT" },
-      { host: "claude.ai", name: "Claude" },
-      { host: "claude.com", name: "Claude" }
-    ];
-    oauthCors = {
-      "Access-Control-Allow-Origin": "*",
-      "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
-      "Access-Control-Allow-Headers": "Content-Type, Authorization, Mcp-Protocol-Version"
-    };
+    init_access();
+    init_session();
+    init_users();
+    init_access2();
   }
 });
 
@@ -5870,56 +6646,12 @@ var init_operational = __esm({
   }
 });
 
-// app/mcp/bridge.ts
-async function callApi({ method, path, query, body }) {
-  const { dispatch: dispatch2 } = await Promise.resolve().then(() => (init_router(), router_exports));
-  const url = new URL(`http://interno.local${path}`);
-  for (const [key, value] of Object.entries(query ?? {})) if (value !== void 0 && value !== "") url.searchParams.set(key, String(value));
-  const init = { method, headers: { accept: "application/json", ...body !== void 0 ? { "content-type": "application/json" } : {} } };
-  if (body !== void 0) init.body = JSON.stringify(body);
-  const response = await dispatch2(new Request(url, init));
-  const text2 = await response.text();
-  let data = text2;
-  if (!text2) data = { ok: response.ok };
-  else {
-    try {
-      data = JSON.parse(text2);
-    } catch {
-    }
-  }
-  return { ok: response.ok, status: response.status, data };
-}
-function apiErrorMessage(response) {
-  const data = response.data;
-  const message = typeof data === "object" && data && typeof data.error === "string" ? data.error : typeof data === "string" && data ? data : "";
-  if (response.status === 404) return message || "No se encontr\xF3 lo que se pidi\xF3. Revis\xE1 el identificador.";
-  if (response.status === 405) return "Esa operaci\xF3n no est\xE1 disponible.";
-  if (response.status >= 500) return message || "El servidor no pudo completar la operaci\xF3n. Prob\xE1 de nuevo en unos segundos.";
-  return message || `La operaci\xF3n fue rechazada (c\xF3digo ${response.status}).`;
-}
-function shrink(value) {
-  if (JSON.stringify(value)?.length <= MAX_CHARS) return value;
-  const trim = (item, depth) => {
-    if (Array.isArray(item)) {
-      const kept = item.slice(0, MAX_ITEMS).map((entry) => trim(entry, depth + 1));
-      return item.length > MAX_ITEMS ? [...kept, { _omitidos: item.length - MAX_ITEMS, _aviso: "Lista recortada: ped\xED un rango o filtro m\xE1s acotado." }] : kept;
-    }
-    if (item && typeof item === "object" && depth < 8) return Object.fromEntries(Object.entries(item).map(([key, entry]) => [key, trim(entry, depth + 1)]));
-    return item;
-  };
-  return trim(value, 0);
-}
-var MAX_CHARS, MAX_ITEMS;
-var init_bridge = __esm({
-  "app/mcp/bridge.ts"() {
-    "use strict";
-    MAX_CHARS = 12e4;
-    MAX_ITEMS = 100;
-  }
-});
-
 // app/mcp/kit.ts
 import { z } from "zod";
+function responsableActual() {
+  const actor = currentActor();
+  return actor && !actor.shared ? `${actor.name} (MCP)` : "Claude (MCP)";
+}
 function todayKey() {
   return new Intl.DateTimeFormat("en-CA", { timeZone: "America/Montevideo", year: "numeric", month: "2-digit", day: "2-digit" }).format(/* @__PURE__ */ new Date());
 }
@@ -5931,7 +6663,7 @@ function addDays2(date, days) {
 function normalize2(value) {
   return value.trim().toLocaleLowerCase("es").normalize("NFD").replace(new RegExp("\\p{Diacritic}", "gu"), "");
 }
-function fail(message) {
+function fail3(message) {
   return { ok: false, message };
 }
 function done(summary, data) {
@@ -5966,7 +6698,7 @@ function tool(server, context, spec) {
       try {
         return format(await spec.run(args));
       } catch (error) {
-        return format(fail(error instanceof Error ? error.message : "No se pudo completar la operaci\xF3n."));
+        return format(fail3(error instanceof Error ? error.message : "No se pudo completar la operaci\xF3n."));
       }
     })
   );
@@ -5976,7 +6708,7 @@ function apiTool(server, context, spec) {
     ...spec,
     run: async (args) => {
       const response = await callApi(spec.request(args));
-      if (!response.ok) return fail(apiErrorMessage(response));
+      if (!response.ok) return fail3(apiErrorMessage(response));
       const data = spec.pick ? spec.pick(response.data, args) : response.data;
       return done(typeof spec.summary === "function" ? spec.summary(response.data, args) : spec.summary, data);
     }
@@ -5990,14 +6722,14 @@ function count(value, key) {
   const list = value?.[key];
   return Array.isArray(list) ? list.length : 0;
 }
-var isoDate8, RESPONSABLE, fecha, identificador, cantidad, momento;
+var isoDate9, fecha, identificador, cantidad, momento;
 var init_kit = __esm({
   "app/mcp/kit.ts"() {
     "use strict";
+    init_access();
     init_bridge();
-    isoDate8 = /^\d{4}-\d{2}-\d{2}$/;
-    RESPONSABLE = "Claude (MCP)";
-    fecha = (detalle = "Fecha en formato AAAA-MM-DD.") => z.string().regex(isoDate8, "Us\xE1 el formato AAAA-MM-DD.").describe(detalle);
+    isoDate9 = /^\d{4}-\d{2}-\d{2}$/;
+    fecha = (detalle = "Fecha en formato AAAA-MM-DD.") => z.string().regex(isoDate9, "Us\xE1 el formato AAAA-MM-DD.").describe(detalle);
     identificador = (detalle) => z.union([z.string().min(1), z.number()]).describe(detalle);
     cantidad = (detalle) => z.number().int().positive().describe(detalle);
     momento = (detalle = "Fecha y hora ISO 8601, por ejemplo 2026-11-12T14:30:00-03:00.") => z.string().refine((value) => !Number.isNaN(Date.parse(value)), "Us\xE1 fecha y hora ISO 8601.").describe(detalle);
@@ -6035,7 +6767,7 @@ function registerAdminTools(server, context) {
         providerId: args.proveedorId,
         sourceReference: args.referencia,
         note: args.nota,
-        responsible: args.responsable ?? RESPONSABLE
+        responsible: args.responsable ?? responsableActual()
       })
     }),
     summary: "Entrada de stock registrada."
@@ -6057,7 +6789,7 @@ function registerAdminTools(server, context) {
     request: (args) => ({
       method: "POST",
       path: "/api/stock/movements/adjustments",
-      body: { productId: String(args.productoId), stockState: args.estado, quantityDelta: args.diferencia, reason: args.motivo, occurredAt: args.momento ?? (/* @__PURE__ */ new Date()).toISOString(), responsible: args.responsable ?? RESPONSABLE }
+      body: { productId: String(args.productoId), stockState: args.estado, quantityDelta: args.diferencia, reason: args.motivo, occurredAt: args.momento ?? (/* @__PURE__ */ new Date()).toISOString(), responsible: args.responsable ?? responsableActual() }
     }),
     summary: "Ajuste de stock registrado."
   });
@@ -6071,7 +6803,7 @@ function registerAdminTools(server, context) {
     request: (args) => ({
       method: "POST",
       path: `/api/stock/movements/${enc(args.movimientoId)}/reverse`,
-      body: { reason: args.motivo, occurredAt: args.momento ?? (/* @__PURE__ */ new Date()).toISOString(), responsible: args.responsable ?? RESPONSABLE }
+      body: { reason: args.motivo, occurredAt: args.momento ?? (/* @__PURE__ */ new Date()).toISOString(), responsible: args.responsable ?? responsableActual() }
     }),
     summary: "Movimiento revertido."
   });
@@ -6092,15 +6824,15 @@ function registerAdminTools(server, context) {
     run: async (args) => {
       if (args.recursoId !== void 0) {
         const response = await callApi({ method: "PATCH", path: "/api/capacity/resources", body: clean({ id: args.recursoId, name: args.nombre, active: args.activo, displayOrder: args.orden, productKinds: args.produce }) });
-        return response.ok ? done("Recurso actualizado.", response.data) : fail(apiErrorMessage(response));
+        return response.ok ? done("Recurso actualizado.", response.data) : fail3(apiErrorMessage(response));
       }
-      if (!args.nombre || !args.tipo) return fail("Para crear un recurso indic\xE1 nombre y tipo.");
+      if (!args.nombre || !args.tipo) return fail3("Para crear un recurso indic\xE1 nombre y tipo.");
       const created = await callApi({ method: "POST", path: "/api/capacity/resources", body: clean({ name: args.nombre, resourceType: args.tipo, providerId: args.proveedorId, displayOrder: args.orden }) });
-      if (!created.ok) return fail(apiErrorMessage(created));
+      if (!created.ok) return fail3(apiErrorMessage(created));
       const resource = created.data.resource;
       if (args.produce && resource?.id !== void 0) {
         const kinds2 = await callApi({ method: "PATCH", path: "/api/capacity/resources", body: { id: resource.id, productKinds: args.produce } });
-        if (!kinds2.ok) return fail(`El recurso se cre\xF3, pero no se pudo guardar qu\xE9 produce: ${apiErrorMessage(kinds2)}`);
+        if (!kinds2.ok) return fail3(`El recurso se cre\xF3, pero no se pudo guardar qu\xE9 produce: ${apiErrorMessage(kinds2)}`);
         return done("Recurso creado.", kinds2.data);
       }
       return done("Recurso creado.", created.data);
@@ -6141,7 +6873,7 @@ function registerAdminTools(server, context) {
         note: args.nota
       });
       const response = await callApi({ method: args.reglaId === void 0 ? "POST" : "PATCH", path: "/api/capacity/rules", body });
-      return response.ok ? done(args.reglaId === void 0 ? "Regla creada." : "Regla actualizada.", response.data) : fail(apiErrorMessage(response));
+      return response.ok ? done(args.reglaId === void 0 ? "Regla creada." : "Regla actualizada.", response.data) : fail3(apiErrorMessage(response));
     }
   });
   apiTool(server, context, {
@@ -6166,7 +6898,7 @@ function registerAdminTools(server, context) {
       const snapshot2 = await callApi({ method: "GET", path: "/api/capacity", query: { from: today, to: today } });
       const saved = (snapshot2.data?.capacity?.internalDefaults ?? []).find((entry) => entry.operation === "ht");
       const response = await callApi({ method: "PUT", path: "/api/capacity/internal-production", body: { operation: "ht", peopleCount: saved?.peopleCount ?? 0, manualCapacity: unidadesPorDia } });
-      return response.ok ? done("Capacidad del secadero guardada.", response.data) : fail(apiErrorMessage(response));
+      return response.ok ? done("Capacidad del secadero guardada.", response.data) : fail3(apiErrorMessage(response));
     }
   });
   apiTool(server, context, {
@@ -6239,9 +6971,9 @@ function registerAdminTools(server, context) {
     },
     run: async (args) => {
       const body = clean({ name: args.nombre, address: args.direccion, department: args.departamento, active: args.activo });
-      if (args.clienteId === void 0 && !args.nombre) return fail("Para crear un cliente indic\xE1 el nombre.");
+      if (args.clienteId === void 0 && !args.nombre) return fail3("Para crear un cliente indic\xE1 el nombre.");
       const response = await callApi({ method: args.clienteId === void 0 ? "POST" : "PATCH", path: args.clienteId === void 0 ? "/api/clients" : `/api/clients/${enc(args.clienteId)}`, body });
-      return response.ok ? done(args.clienteId === void 0 ? "Cliente creado." : "Cliente actualizado.", response.data) : fail(apiErrorMessage(response));
+      return response.ok ? done(args.clienteId === void 0 ? "Cliente creado." : "Cliente actualizado.", response.data) : fail3(apiErrorMessage(response));
     }
   });
   apiTool(server, context, {
@@ -6315,7 +7047,7 @@ function registerAdminTools(server, context) {
     access: "write",
     input: { productoId: z2.string().optional().describe("ID del producto a editar. Si se omite, se crea uno nuevo."), ...productoCampos },
     run: async (args) => {
-      if (args.productoId === void 0 && (!args.tipo || !args.codigo)) return fail("Para crear un producto indic\xE1 tipo y c\xF3digo.");
+      if (args.productoId === void 0 && (!args.tipo || !args.codigo)) return fail3("Para crear un producto indic\xE1 tipo y c\xF3digo.");
       const body = clean({
         kind: args.tipo,
         measure: args.medida,
@@ -6330,11 +7062,11 @@ function registerAdminTools(server, context) {
       if (args.productoId !== void 0 && !args.tipo) {
         const current = await callApi({ method: "GET", path: "/api/products" });
         const found = (current.data.products ?? []).find((item) => item.id === args.productoId);
-        if (!found) return fail("Producto no encontrado.");
+        if (!found) return fail3("Producto no encontrado.");
         body.kind = found.kind;
       }
       const response = await callApi({ method: args.productoId === void 0 ? "POST" : "PATCH", path: args.productoId === void 0 ? "/api/products" : `/api/products/${enc(args.productoId)}`, body });
-      return response.ok ? done(args.productoId === void 0 ? "Producto creado." : "Producto actualizado.", response.data) : fail(apiErrorMessage(response));
+      return response.ok ? done(args.productoId === void 0 ? "Producto creado." : "Producto actualizado.", response.data) : fail3(apiErrorMessage(response));
     }
   });
   apiTool(server, context, {
@@ -6370,10 +7102,10 @@ function registerAdminTools(server, context) {
       suministra: z2.string().optional().describe("Qu\xE9 provee (texto libre).")
     },
     run: async (args) => {
-      if (args.proveedorId === void 0 && (!args.nombre || !args.tipo)) return fail("Para crear un proveedor indic\xE1 nombre y tipo.");
+      if (args.proveedorId === void 0 && (!args.nombre || !args.tipo)) return fail3("Para crear un proveedor indic\xE1 nombre y tipo.");
       const body = clean({ name: args.nombre, type: args.tipo, supplies: args.suministra ?? (args.proveedorId === void 0 ? args.tipo : void 0) });
       const response = await callApi({ method: args.proveedorId === void 0 ? "POST" : "PATCH", path: args.proveedorId === void 0 ? "/api/providers" : `/api/providers/${enc(args.proveedorId)}`, body });
-      return response.ok ? done(args.proveedorId === void 0 ? "Proveedor creado." : "Proveedor actualizado.", response.data) : fail(apiErrorMessage(response));
+      return response.ok ? done(args.proveedorId === void 0 ? "Proveedor creado." : "Proveedor actualizado.", response.data) : fail3(apiErrorMessage(response));
     }
   });
   apiTool(server, context, {
@@ -6394,7 +7126,7 @@ var init_tools_admin = __esm({
     init_bridge();
     init_kit();
     enc = (value) => encodeURIComponent(String(value));
-    responsable = z2.string().min(1).optional().describe(`Qui\xE9n lo hace. Si se omite, se registra \xAB${RESPONSABLE}\xBB.`);
+    responsable = z2.string().min(1).optional().describe("Qui\xE9n lo hace. Si se omite, se registra la persona conectada.");
     estadoStock = z2.enum(["pending_treatment", "ready"]).describe("pending_treatment = pendiente de HT; ready = listo.");
     tiposProducto = z2.enum(["Pallet", "Piso", "Bin"]);
   }
@@ -6442,7 +7174,7 @@ function registerLogisticsTools(server, context) {
         plannedDate: args.fecha,
         transportSource: args.origenTransporte,
         transportProviderId: args.transportistaId,
-        responsible: args.responsable ?? RESPONSABLE,
+        responsible: args.responsable ?? responsableActual(),
         lines: args.lineas.map((line) => ({ orderLineId: line.lineaId, plannedQuantity: line.cantidad }))
       })
     }),
@@ -6469,7 +7201,7 @@ function registerLogisticsTools(server, context) {
         plannedDate: args.fecha,
         transportSource: args.origenTransporte,
         transportProviderId: args.transportistaId,
-        responsible: args.responsable ?? RESPONSABLE,
+        responsible: args.responsable ?? responsableActual(),
         lines: args.lineas.map((line) => ({ orderLineId: line.lineaId, plannedQuantity: line.cantidad }))
       })
     }),
@@ -6496,7 +7228,7 @@ function registerLogisticsTools(server, context) {
         nextStatus: args.estado,
         remittance: args.remito,
         sharedRemittanceReason: args.motivoRemitoCompartido,
-        responsible: args.responsable ?? RESPONSABLE,
+        responsible: args.responsable ?? responsableActual(),
         loadedLines: args.cargaReal?.map((line) => ({ shipmentLineId: String(line.lineaViajeId), loadedQuantity: line.cantidad })),
         deliveredLines: args.entregaReal?.map((line) => ({ shipmentLineId: String(line.lineaViajeId), deliveredQuantity: line.cantidad }))
       })
@@ -6518,7 +7250,7 @@ function registerLogisticsTools(server, context) {
     request: (args) => ({
       method: "POST",
       path: `/api/shipments/${enc2(args.viajeId)}/reschedule`,
-      body: clean({ newDate: args.nuevaFecha, reason: args.motivo, note: args.nota, responsible: args.responsable ?? RESPONSABLE })
+      body: clean({ newDate: args.nuevaFecha, reason: args.motivo, note: args.nota, responsible: args.responsable ?? responsableActual() })
     }),
     summary: "Viaje reprogramado."
   });
@@ -6558,7 +7290,7 @@ function registerLogisticsTools(server, context) {
         status: args.estado,
         destinationAddress: args.direccionDestino,
         note: args.nota,
-        responsible: args.responsable ?? RESPONSABLE
+        responsible: args.responsable ?? responsableActual()
       })
     }),
     summary: "Salida guardada."
@@ -6602,7 +7334,7 @@ var init_tools_logistics = __esm({
     "use strict";
     init_kit();
     enc2 = (value) => encodeURIComponent(String(value));
-    responsable2 = z3.string().min(1).optional().describe(`Qui\xE9n lo hace. Si se omite, se registra \xAB${RESPONSABLE}\xBB.`);
+    responsable2 = z3.string().min(1).optional().describe("Qui\xE9n lo hace. Si se omite, se registra la persona conectada.");
     lineasViaje = z3.array(z3.object({
       lineaId: z3.string().min(1).describe("ID de la l\xEDnea del pedido (de detalle_pedido)."),
       cantidad: cantidad("Unidades que van en este viaje.")
@@ -6817,7 +7549,7 @@ function registerOperationTools(server, context) {
         productId: String(args.productoId),
         quantity: args.cantidad,
         performedAt: args.momento ?? (/* @__PURE__ */ new Date()).toISOString(),
-        responsible: args.responsable ?? RESPONSABLE,
+        responsible: args.responsable ?? responsableActual(),
         orderLineId: args.lineaPedidoId,
         clientProductId: args.clienteProductoId,
         note: args.nota
@@ -6840,7 +7572,7 @@ function registerOperationTools(server, context) {
     request: (args) => ({
       method: "POST",
       path: "/api/treatment/results",
-      body: clean({ orderId: String(args.pedidoId), orderLineId: args.lineaId, date: args.fecha, responsible: args.responsable ?? RESPONSABLE, note: args.nota })
+      body: clean({ orderId: String(args.pedidoId), orderLineId: args.lineaId, date: args.fecha, responsible: args.responsable ?? responsableActual(), note: args.nota })
     }),
     summary: "Registrado como no realizado."
   });
@@ -6859,7 +7591,7 @@ function registerOperationTools(server, context) {
     request: (args) => ({
       method: "POST",
       path: `/api/treatment/batches/${enc3(args.loteId)}/reverse`,
-      body: { note: args.motivo, responsible: args.responsable ?? RESPONSABLE, performedAt: args.momento ?? (/* @__PURE__ */ new Date()).toISOString() }
+      body: { note: args.motivo, responsible: args.responsable ?? responsableActual(), performedAt: args.momento ?? (/* @__PURE__ */ new Date()).toISOString() }
     }),
     summary: "Lote revertido."
   });
@@ -6870,7 +7602,7 @@ var init_tools_operations = __esm({
     "use strict";
     init_kit();
     enc3 = (value) => encodeURIComponent(String(value));
-    responsable3 = z4.string().min(1).optional().describe(`Qui\xE9n lo hace. Si se omite, se registra \xAB${RESPONSABLE}\xBB.`);
+    responsable3 = z4.string().min(1).optional().describe("Qui\xE9n lo hace. Si se omite, se registra la persona conectada.");
   }
 });
 
@@ -6899,14 +7631,14 @@ function registerReadTools(server, context) {
     run: async ({ estado, cliente, texto, limite }) => {
       const clientNeedle = normalize2(cliente ?? "");
       const textNeedle = normalize2(texto ?? "");
-      const matches = (await getOrders()).filter((order) => {
+      const matches2 = (await getOrders()).filter((order) => {
         if (estado === "abiertos" && isOrderClosed(order)) return false;
         if (estado === "cerrados" && !isOrderClosed(order)) return false;
         if (clientNeedle && !normalize2(order.client).includes(clientNeedle)) return false;
         if (textNeedle && !normalize2([order.id, order.reference, order.notes ?? "", ...order.lines.map((line) => line.product)].join(" ")).includes(textNeedle)) return false;
         return true;
       });
-      return done(`Hay ${matches.length} pedido(s) ${estado === "todos" ? "" : estado}${matches.length > limite ? `; muestro los primeros ${limite}` : ""}.`, { total: matches.length, pedidos: matches.slice(0, limite).map(summarizeOrder) });
+      return done(`Hay ${matches2.length} pedido(s) ${estado === "todos" ? "" : estado}${matches2.length > limite ? `; muestro los primeros ${limite}` : ""}.`, { total: matches2.length, pedidos: matches2.slice(0, limite).map(summarizeOrder) });
     }
   });
   apiTool(server, context, {
@@ -7006,7 +7738,7 @@ function registerReadTools(server, context) {
     },
     run: async ({ consulta, tipo, activo, limite }) => {
       const response = await callApi({ method: "GET", path: "/api/products" });
-      if (!response.ok) return fail(apiErrorMessage(response));
+      if (!response.ok) return fail3(apiErrorMessage(response));
       const needle = normalize2(consulta ?? "");
       const all = (response.data.products ?? []).filter((product) => product.stockActive !== false);
       const found = all.filter((product) => (!tipo || product.kind === tipo) && (activo === void 0 || Boolean(product.commercialActive) === activo) && (!needle || normalize2(JSON.stringify(product)).includes(needle)));
@@ -7030,7 +7762,7 @@ function registerReadTools(server, context) {
     input: { tipo: z5.enum(["Aserradero", "Transporte", "Importador"]).optional() },
     run: async ({ tipo }) => {
       const response = await callApi({ method: "GET", path: "/api/providers" });
-      if (!response.ok) return fail(apiErrorMessage(response));
+      if (!response.ok) return fail3(apiErrorMessage(response));
       const providers2 = (response.data.providers ?? []).filter((provider) => !tipo || provider.type === tipo);
       return done(`Hay ${providers2.length} proveedor(es).`, { proveedores: providers2 });
     }
@@ -7047,9 +7779,9 @@ function registerReadTools(server, context) {
         callApi({ method: "GET", path: `/api/clients/${id}` }),
         callApi({ method: "GET", path: `/api/clients/${id}/products`, query: { active: true } })
       ]);
-      if (!detail.ok) return fail(apiErrorMessage(detail));
-      const visible = detail.data;
-      const cliente = { ...visible, products: (visible.products ?? []).filter((item) => item.active && item.product?.stockActive !== false) };
+      if (!detail.ok) return fail3(apiErrorMessage(detail));
+      const visible2 = detail.data;
+      const cliente = { ...visible2, products: (visible2.products ?? []).filter((item) => item.active && item.product?.stockActive !== false) };
       return done("Cliente y productos habilitados para pedidos.", { cliente, productosParaPedido: options.data?.products ?? [] });
     }
   });
@@ -7141,8 +7873,8 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z as z6 } from "zod";
 function resolveRange(from, to) {
   const today = todayKey();
-  const resolvedFrom = from && isoDate8.test(from) ? from : today;
-  const resolvedTo = to && isoDate8.test(to) ? to : addDays2(resolvedFrom, 50);
+  const resolvedFrom = from && isoDate9.test(from) ? from : today;
+  const resolvedTo = to && isoDate9.test(to) ? to : addDays2(resolvedFrom, 50);
   if (resolvedFrom > resolvedTo) throw new Error("La fecha inicial no puede ser posterior a la fecha final.");
   return { from: resolvedFrom, to: resolvedTo, today };
 }
@@ -7172,8 +7904,8 @@ function createMcpServer(options = {}) {
       title: "Resumen operativo",
       description: "Resume pedidos abiertos, entregas y alertas para un per\xEDodo. Usalo para preguntas como qu\xE9 pasa en los pr\xF3ximos d\xEDas o qu\xE9 cambi\xF3 en la operaci\xF3n.",
       inputSchema: {
-        desde: z6.string().regex(isoDate8).optional().describe("Fecha inicial YYYY-MM-DD. Por defecto, hoy en Uruguay."),
-        hasta: z6.string().regex(isoDate8).optional().describe("Fecha final YYYY-MM-DD. Por defecto, 50 d\xEDas desde la fecha inicial."),
+        desde: z6.string().regex(isoDate9).optional().describe("Fecha inicial YYYY-MM-DD. Por defecto, hoy en Uruguay."),
+        hasta: z6.string().regex(isoDate9).optional().describe("Fecha final YYYY-MM-DD. Por defecto, 50 d\xEDas desde la fecha inicial."),
         clientes: z6.array(z6.string().min(1)).max(10).optional().describe("Nombres exactos de clientes. Si se omite, incluye todos.")
       },
       outputSchema: { data: z6.unknown() },
@@ -7216,8 +7948,8 @@ function createMcpServer(options = {}) {
       title: "Listar pedidos en riesgo",
       description: "Lista alertas operativas por atraso, HT, producci\xF3n o transporte. Permite filtrar por cliente, fechas y severidad.",
       inputSchema: {
-        desde: z6.string().regex(isoDate8).optional(),
-        hasta: z6.string().regex(isoDate8).optional(),
+        desde: z6.string().regex(isoDate9).optional(),
+        hasta: z6.string().regex(isoDate9).optional(),
         clientes: z6.array(z6.string().min(1)).max(10).optional(),
         severidad: z6.enum(severities).optional()
       },
@@ -7247,9 +7979,9 @@ function createMcpServer(options = {}) {
     async ({ consulta }) => {
       const needle = normalize2(consulta);
       const orders2 = await getOrders();
-      const matches = orders2.filter((order) => [order.id, order.reference, order.client].some((value) => normalize2(value).includes(needle)));
-      const data = matches.slice(0, 20).map(summarizeOrder);
-      return textResult(matches.length ? `Encontr\xE9 ${matches.length} pedido(s) relacionados con \u201C${consulta}\u201D.` : `No encontr\xE9 pedidos relacionados con \u201C${consulta}\u201D.`, data);
+      const matches2 = orders2.filter((order) => [order.id, order.reference, order.client].some((value) => normalize2(value).includes(needle)));
+      const data = matches2.slice(0, 20).map(summarizeOrder);
+      return textResult(matches2.length ? `Encontr\xE9 ${matches2.length} pedido(s) relacionados con \u201C${consulta}\u201D.` : `No encontr\xE9 pedidos relacionados con \u201C${consulta}\u201D.`, data);
     }
   );
   server.registerTool(
@@ -7339,58 +8071,61 @@ var init_server = __esm({
 });
 
 // app/mcp/route.ts
-var route_exports55 = {};
-__export(route_exports55, {
-  DELETE: () => DELETE7,
-  GET: () => GET25,
+var route_exports59 = {};
+__export(route_exports59, {
+  DELETE: () => DELETE8,
+  GET: () => GET28,
   OPTIONS: () => OPTIONS,
-  POST: () => POST28,
+  POST: () => POST30,
   dynamic: () => dynamic,
   runtime: () => runtime
 });
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
 function withCors(response) {
-  const headers = new Headers(response.headers);
-  for (const [key, value] of Object.entries(corsHeaders)) headers.set(key, value);
-  return new Response(response.body, { status: response.status, statusText: response.statusText, headers });
+  const headers2 = new Headers(response.headers);
+  for (const [key, value] of Object.entries(corsHeaders)) headers2.set(key, value);
+  return new Response(response.body, { status: response.status, statusText: response.statusText, headers: headers2 });
 }
-function accessFor(request) {
-  if (!process.env.MCP_TOKEN?.trim() && !process.env.MCP_READ_TOKEN?.trim()) return "read";
+async function personFor(request) {
+  if (!oauthEnabled() && !accessRequired()) return sharedPerson("read");
   const sent = /^Bearer\s+(.+)$/i.exec(request.headers.get("authorization") ?? "")?.[1]?.trim() ?? "";
-  return accessForBearer(sent) ?? "denied";
+  return personForBearer(sent);
 }
 async function handle(request) {
-  const access = accessFor(request);
-  if (access === "denied") {
+  const person = await personFor(request);
+  if (!person) {
     return withCors(new Response(JSON.stringify({ jsonrpc: "2.0", error: { code: -32001, message: "Falta el token de acceso o no es v\xE1lido." }, id: null }), {
       status: 401,
       headers: { "content-type": "application/json", "WWW-Authenticate": `Bearer realm="mcp", resource_metadata="${publicOrigin(request)}/.well-known/oauth-protected-resource"` }
     }));
   }
-  const server = createMcpServer({ canWrite: access === "write" });
-  const transport = new WebStandardStreamableHTTPServerTransport({
-    sessionIdGenerator: void 0,
-    enableJsonResponse: true
+  return runAs(actorFor(person, "mcp"), async () => {
+    const server = createMcpServer({ canWrite: person.scope === "write" });
+    const transport = new WebStandardStreamableHTTPServerTransport({
+      sessionIdGenerator: void 0,
+      enableJsonResponse: true
+    });
+    await server.connect(transport);
+    return withCors(await transport.handleRequest(request));
   });
-  await server.connect(transport);
-  return withCors(await transport.handleRequest(request));
 }
-async function POST28(request) {
+async function POST30(request) {
   return handle(request);
 }
-async function GET25(request) {
+async function GET28(request) {
   return handle(request);
 }
-async function DELETE7(request) {
+async function DELETE8(request) {
   return handle(request);
 }
 async function OPTIONS() {
   return new Response(null, { status: 204, headers: corsHeaders });
 }
 var runtime, dynamic, corsHeaders;
-var init_route55 = __esm({
+var init_route59 = __esm({
   "app/mcp/route.ts"() {
     "use strict";
+    init_access();
     init_core();
     init_server();
     runtime = "nodejs";
@@ -7405,11 +8140,11 @@ var init_route55 = __esm({
 });
 
 // app/oauth/authorize/route.ts
-var route_exports56 = {};
-__export(route_exports56, {
-  GET: () => GET26,
+var route_exports60 = {};
+__export(route_exports60, {
+  GET: () => GET29,
   OPTIONS: () => OPTIONS2,
-  POST: () => POST29
+  POST: () => POST31
 });
 function check(params) {
   const redirect = params.redirect_uri ?? "";
@@ -7424,30 +8159,38 @@ function form(params, clientName, error = "") {
 <p><b>${escape(clientName)}</b> quiere leer y modificar el control operativo (pedidos, producci\xF3n, log\xEDstica y stock).</p>
 <form method="post" action="/oauth/authorize" autocomplete="off">
 ${hidden.filter((name) => params[name] !== void 0).map((name) => `<input type="hidden" name="${name}" value="${escape(params[name])}">`).join("")}
-<label for="code">C\xF3digo de acceso</label>
-<input id="code" name="code" type="password" required autofocus autocapitalize="none" autocorrect="off" spellcheck="false" inputmode="text">
+<label for="user">Usuario</label>
+<input id="user" name="user" autofocus autocapitalize="none" autocorrect="off" spellcheck="false" value="${escape(params.user ?? "")}">
+<label for="code">Contrase\xF1a</label>
+<input id="code" name="code" type="password" required autocapitalize="none" autocorrect="off" spellcheck="false">
 ${error ? `<div class="error" role="alert">${escape(error)}</div>` : ""}
 <button type="submit">Autorizar</button>
 </form><small>Si no iniciaste esta conexi\xF3n, cerr\xE1 esta p\xE1gina.</small>`, error ? 401 : 200);
 }
-async function GET26(request) {
+async function GET29(request) {
   if (!oauthEnabled()) return page("<h1>No disponible</h1><p>El acceso con OAuth no est\xE1 habilitado en este servidor.</p>", 404);
   const params = Object.fromEntries(new URL(request.url).searchParams);
   const result = check(params);
   if ("error" in result) return page(`<h1>No se pudo conectar</h1><p>${escape(result.error ?? "")}</p>`, 400);
   return form(params, result.client.name);
 }
-async function POST29(request) {
+async function POST31(request) {
   if (!oauthEnabled()) return page("<h1>No disponible</h1><p>El acceso con OAuth no est\xE1 habilitado en este servidor.</p>", 404);
   const params = await readParams(request);
   const result = check(params);
   if ("error" in result) return page(`<h1>No se pudo conectar</h1><p>${escape(result.error ?? "")}</p>`, 400);
-  const scope = accessForCode(params.code ?? "");
-  if (!scope) {
+  if (tooManyFailures(request)) return form(params, result.client.name, "Demasiados intentos. Esper\xE1 15 minutos.");
+  const typedUser = params.user?.trim() ?? "";
+  const { person, known } = typedUser ? await personForPassword(typedUser, params.code ?? "") : { person: personForSharedCode(params.code ?? ""), known: void 0 };
+  if (!person) {
+    noteFailure(request);
+    await recordFailedLogin(known, "mcp");
     await new Promise((resolve) => setTimeout(resolve, 1500));
-    return form(params, result.client.name, "C\xF3digo incorrecto. Prob\xE1 de nuevo.");
+    return form(params, result.client.name, "Usuario o contrase\xF1a incorrectos.");
   }
-  const code = sign({ t: "code", cid: params.client_id, ru: result.redirect, cc: params.code_challenge, scope }, CODE_SECONDS);
+  clearFailures(request);
+  await recordLogin(person, "mcp");
+  const code = sign({ t: "code", cid: params.client_id, ru: result.redirect, cc: params.code_challenge, scope: person.scope, id: person.id, v: person.version }, CODE_SECONDS);
   const target = new URL(result.redirect);
   target.searchParams.set("code", code);
   if (params.state) target.searchParams.set("state", params.state);
@@ -7457,9 +8200,11 @@ async function OPTIONS2() {
   return new Response(null, { status: 204, headers: oauthCors });
 }
 var page, escape, hidden;
-var init_route56 = __esm({
+var init_route60 = __esm({
   "app/oauth/authorize/route.ts"() {
     "use strict";
+    init_access();
+    init_audit();
     init_core();
     page = (body, status = 200) => new Response(`<!doctype html>
 <html lang="es"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex">
@@ -7483,12 +8228,12 @@ button{width:100%;min-height:48px;margin-top:16px;border:0;border-radius:8px;bac
 });
 
 // app/oauth/token/route.ts
-var route_exports57 = {};
-__export(route_exports57, {
+var route_exports61 = {};
+__export(route_exports61, {
   OPTIONS: () => OPTIONS3,
-  POST: () => POST30
+  POST: () => POST32
 });
-async function POST30(request) {
+async function POST32(request) {
   if (!oauthEnabled()) return oauthError("temporarily_unavailable", "El acceso con OAuth no est\xE1 habilitado en este servidor.", 404);
   const params = await readParams(request);
   const clientId = clientIdFrom(request, params);
@@ -7498,19 +8243,23 @@ async function POST30(request) {
     if (!code || code.cid !== clientId) return oauthError("invalid_grant", "El c\xF3digo venci\xF3 o no es v\xE1lido. Volv\xE9 a conectar.");
     if (code.ru !== params.redirect_uri) return oauthError("invalid_grant", "La direcci\xF3n de retorno no coincide.");
     if (!params.code_verifier || !pkceMatches(params.code_verifier, String(code.cc))) return oauthError("invalid_grant", "La verificaci\xF3n PKCE fall\xF3.");
-    return json(issueTokens(code.scope, clientId));
+    const person = await personForToken(code);
+    if (!person) return oauthError("invalid_grant", "El acceso ya no est\xE1 vigente. Volv\xE9 a conectar.");
+    return json(issueTokens(person, clientId));
   }
   if (params.grant_type === "refresh_token") {
     const refresh = verify(params.refresh_token ?? "", "refresh");
     if (!refresh || refresh.cid !== clientId) return oauthError("invalid_grant", "La sesi\xF3n venci\xF3. Volv\xE9 a conectar.");
-    return json(issueTokens(refresh.scope, clientId));
+    const person = await personForToken(refresh);
+    if (!person) return oauthError("invalid_grant", "El acceso ya no est\xE1 vigente. Volv\xE9 a conectar.");
+    return json(issueTokens(person, clientId));
   }
   return oauthError("unsupported_grant_type", "Solo se admite authorization_code y refresh_token.");
 }
 async function OPTIONS3() {
   return new Response(null, { status: 204, headers: oauthCors });
 }
-var init_route57 = __esm({
+var init_route61 = __esm({
   "app/oauth/token/route.ts"() {
     "use strict";
     init_core();
@@ -7518,12 +8267,12 @@ var init_route57 = __esm({
 });
 
 // app/oauth/register/route.ts
-var route_exports58 = {};
-__export(route_exports58, {
+var route_exports62 = {};
+__export(route_exports62, {
   OPTIONS: () => OPTIONS4,
-  POST: () => POST31
+  POST: () => POST33
 });
-async function POST31(request) {
+async function POST33(request) {
   if (!oauthEnabled()) return oauthError("temporarily_unavailable", "El acceso con OAuth no est\xE1 habilitado en este servidor.", 404);
   const body = await request.json().catch(() => null);
   const uris = Array.isArray(body?.redirect_uris) ? body.redirect_uris.filter((item) => typeof item === "string") : [];
@@ -7542,7 +8291,7 @@ async function POST31(request) {
 async function OPTIONS4() {
   return new Response(null, { status: 204, headers: oauthCors });
 }
-var init_route58 = __esm({
+var init_route62 = __esm({
   "app/oauth/register/route.ts"() {
     "use strict";
     init_core();
@@ -7550,19 +8299,19 @@ var init_route58 = __esm({
 });
 
 // app/oauth/well-known-authorization-server/route.ts
-var route_exports59 = {};
-__export(route_exports59, {
-  GET: () => GET27,
+var route_exports63 = {};
+__export(route_exports63, {
+  GET: () => GET30,
   OPTIONS: () => OPTIONS5
 });
-async function GET27(request) {
+async function GET30(request) {
   if (!oauthEnabled()) return json({ error: "not_found" }, 404);
-  const origin = publicOrigin(request);
+  const origin2 = publicOrigin(request);
   return json({
-    issuer: origin,
-    authorization_endpoint: `${origin}/oauth/authorize`,
-    token_endpoint: `${origin}/oauth/token`,
-    registration_endpoint: `${origin}/oauth/register`,
+    issuer: origin2,
+    authorization_endpoint: `${origin2}/oauth/authorize`,
+    token_endpoint: `${origin2}/oauth/token`,
+    registration_endpoint: `${origin2}/oauth/register`,
     response_types_supported: ["code"],
     grant_types_supported: ["authorization_code", "refresh_token"],
     code_challenge_methods_supported: ["S256"],
@@ -7573,7 +8322,7 @@ async function GET27(request) {
 async function OPTIONS5() {
   return new Response(null, { status: 204, headers: oauthCors });
 }
-var init_route59 = __esm({
+var init_route63 = __esm({
   "app/oauth/well-known-authorization-server/route.ts"() {
     "use strict";
     init_core();
@@ -7581,20 +8330,20 @@ var init_route59 = __esm({
 });
 
 // app/oauth/well-known-protected-resource/route.ts
-var route_exports60 = {};
-__export(route_exports60, {
-  GET: () => GET28,
+var route_exports64 = {};
+__export(route_exports64, {
+  GET: () => GET31,
   OPTIONS: () => OPTIONS6
 });
-async function GET28(request) {
+async function GET31(request) {
   if (!oauthEnabled()) return json({ error: "not_found" }, 404);
-  const origin = publicOrigin(request);
-  return json({ resource: `${origin}/mcp`, authorization_servers: [origin], bearer_methods_supported: ["header"], scopes_supported: ["mcp"] });
+  const origin2 = publicOrigin(request);
+  return json({ resource: `${origin2}/mcp`, authorization_servers: [origin2], bearer_methods_supported: ["header"], scopes_supported: ["mcp"] });
 }
 async function OPTIONS6() {
   return new Response(null, { status: 204, headers: oauthCors });
 }
-var init_route60 = __esm({
+var init_route64 = __esm({
   "app/oauth/well-known-protected-resource/route.ts"() {
     "use strict";
     init_core();
@@ -7621,52 +8370,56 @@ var init_route_map = __esm({
       { pattern: new RegExp("^/api/logistics$"), keys: [], load: () => Promise.resolve().then(() => (init_route12(), route_exports12)) },
       { pattern: new RegExp("^/api/logistics/runs$"), keys: [], load: () => Promise.resolve().then(() => (init_route13(), route_exports13)) },
       { pattern: new RegExp("^/api/logistics/snapshot$"), keys: [], load: () => Promise.resolve().then(() => (init_route14(), route_exports14)) },
-      { pattern: new RegExp("^/api/orders$"), keys: [], load: () => Promise.resolve().then(() => (init_route15(), route_exports15)) },
-      { pattern: new RegExp("^/api/product-levels$"), keys: [], load: () => Promise.resolve().then(() => (init_route16(), route_exports16)) },
-      { pattern: new RegExp("^/api/products$"), keys: [], load: () => Promise.resolve().then(() => (init_route17(), route_exports17)) },
-      { pattern: new RegExp("^/api/providers$"), keys: [], load: () => Promise.resolve().then(() => (init_route18(), route_exports18)) },
-      { pattern: new RegExp("^/api/stock/movements/adjustments$"), keys: [], load: () => Promise.resolve().then(() => (init_route19(), route_exports19)) },
-      { pattern: new RegExp("^/api/stock/movements/receipts$"), keys: [], load: () => Promise.resolve().then(() => (init_route20(), route_exports20)) },
-      { pattern: new RegExp("^/api/stock/summary$"), keys: [], load: () => Promise.resolve().then(() => (init_route21(), route_exports21)) },
-      { pattern: new RegExp("^/api/treatment/batches$"), keys: [], load: () => Promise.resolve().then(() => (init_route22(), route_exports22)) },
-      { pattern: new RegExp("^/api/treatment/options$"), keys: [], load: () => Promise.resolve().then(() => (init_route23(), route_exports23)) },
-      { pattern: new RegExp("^/api/treatment/results$"), keys: [], load: () => Promise.resolve().then(() => (init_route24(), route_exports24)) },
-      { pattern: new RegExp("^/api/treatment$"), keys: [], load: () => Promise.resolve().then(() => (init_route25(), route_exports25)) },
-      { pattern: new RegExp("^/api/client-product-assets/([^/]+)/content$"), keys: ["id"], load: () => Promise.resolve().then(() => (init_route26(), route_exports26)) },
-      { pattern: new RegExp("^/api/client-product-assets/([^/]+)$"), keys: ["id"], load: () => Promise.resolve().then(() => (init_route27(), route_exports27)) },
-      { pattern: new RegExp("^/api/client-product-assets/([^/]+)/signed-url$"), keys: ["id"], load: () => Promise.resolve().then(() => (init_route28(), route_exports28)) },
-      { pattern: new RegExp("^/api/client-products/([^/]+)/assets$"), keys: ["id"], load: () => Promise.resolve().then(() => (init_route29(), route_exports29)) },
-      { pattern: new RegExp("^/api/client-products/([^/]+)$"), keys: ["id"], load: () => Promise.resolve().then(() => (init_route30(), route_exports30)) },
-      { pattern: new RegExp("^/api/clients/([^/]+)/products$"), keys: ["clientId"], load: () => Promise.resolve().then(() => (init_route31(), route_exports31)) },
-      { pattern: new RegExp("^/api/clients/([^/]+)$"), keys: ["clientId"], load: () => Promise.resolve().then(() => (init_route32(), route_exports32)) },
-      { pattern: new RegExp("^/api/logistics/routes/([^/]+)$"), keys: ["id"], load: () => Promise.resolve().then(() => (init_route33(), route_exports33)) },
-      { pattern: new RegExp("^/api/order-lines/([^/]+)/production-allocations$"), keys: ["id"], load: () => Promise.resolve().then(() => (init_route34(), route_exports34)) },
-      { pattern: new RegExp("^/api/orders/([^/]+)/drying$"), keys: ["id"], load: () => Promise.resolve().then(() => (init_route35(), route_exports35)) },
-      { pattern: new RegExp("^/api/orders/([^/]+)/history$"), keys: ["id"], load: () => Promise.resolve().then(() => (init_route36(), route_exports36)) },
-      { pattern: new RegExp("^/api/orders/([^/]+)/production-plan$"), keys: ["id"], load: () => Promise.resolve().then(() => (init_route37(), route_exports37)) },
-      { pattern: new RegExp("^/api/orders/([^/]+)$"), keys: ["id"], load: () => Promise.resolve().then(() => (init_route38(), route_exports38)) },
-      { pattern: new RegExp("^/api/orders/([^/]+)/shipments$"), keys: ["id"], load: () => Promise.resolve().then(() => (init_route39(), route_exports39)) },
-      { pattern: new RegExp("^/api/orders/([^/]+)/transport$"), keys: ["id"], load: () => Promise.resolve().then(() => (init_route40(), route_exports40)) },
-      { pattern: new RegExp("^/api/orders/([^/]+)/updates$"), keys: ["id"], load: () => Promise.resolve().then(() => (init_route41(), route_exports41)) },
-      { pattern: new RegExp("^/api/production-allocations/([^/]+)/complete$"), keys: ["id"], load: () => Promise.resolve().then(() => (init_route42(), route_exports42)) },
-      { pattern: new RegExp("^/api/production-allocations/([^/]+)/confirm$"), keys: ["id"], load: () => Promise.resolve().then(() => (init_route43(), route_exports43)) },
-      { pattern: new RegExp("^/api/production-allocations/([^/]+)/move$"), keys: ["id"], load: () => Promise.resolve().then(() => (init_route44(), route_exports44)) },
-      { pattern: new RegExp("^/api/production-allocations/([^/]+)/result$"), keys: ["id"], load: () => Promise.resolve().then(() => (init_route45(), route_exports45)) },
-      { pattern: new RegExp("^/api/products/([^/]+)$"), keys: ["id"], load: () => Promise.resolve().then(() => (init_route46(), route_exports46)) },
-      { pattern: new RegExp("^/api/providers/([^/]+)$"), keys: ["id"], load: () => Promise.resolve().then(() => (init_route47(), route_exports47)) },
-      { pattern: new RegExp("^/api/shipments/([^/]+)/reschedule$"), keys: ["id"], load: () => Promise.resolve().then(() => (init_route48(), route_exports48)) },
-      { pattern: new RegExp("^/api/shipments/([^/]+)$"), keys: ["id"], load: () => Promise.resolve().then(() => (init_route49(), route_exports49)) },
-      { pattern: new RegExp("^/api/shipments/([^/]+)/transition$"), keys: ["id"], load: () => Promise.resolve().then(() => (init_route50(), route_exports50)) },
-      { pattern: new RegExp("^/api/stock/([^/]+)$"), keys: ["productId"], load: () => Promise.resolve().then(() => (init_route51(), route_exports51)) },
-      { pattern: new RegExp("^/api/stock/movements/([^/]+)/reverse$"), keys: ["id"], load: () => Promise.resolve().then(() => (init_route52(), route_exports52)) },
-      { pattern: new RegExp("^/api/treatment/batches/([^/]+)/reverse$"), keys: ["id"], load: () => Promise.resolve().then(() => (init_route53(), route_exports53)) },
-      { pattern: new RegExp("^/api/treatment/batches/([^/]+)$"), keys: ["id"], load: () => Promise.resolve().then(() => (init_route54(), route_exports54)) },
-      { pattern: /^\/mcp$/, keys: [], load: () => Promise.resolve().then(() => (init_route55(), route_exports55)) },
-      { pattern: /^\/oauth\/authorize$/, keys: [], load: () => Promise.resolve().then(() => (init_route56(), route_exports56)) },
-      { pattern: /^\/oauth\/token$/, keys: [], load: () => Promise.resolve().then(() => (init_route57(), route_exports57)) },
-      { pattern: /^\/oauth\/register$/, keys: [], load: () => Promise.resolve().then(() => (init_route58(), route_exports58)) },
-      { pattern: /^\/\.well-known\/(oauth-authorization-server|openid-configuration)(\/.*)?$/, keys: [], load: () => Promise.resolve().then(() => (init_route59(), route_exports59)) },
-      { pattern: /^\/\.well-known\/oauth-protected-resource(\/.*)?$/, keys: [], load: () => Promise.resolve().then(() => (init_route60(), route_exports60)) }
+      { pattern: new RegExp("^/api/logs$"), keys: [], load: () => Promise.resolve().then(() => (init_route15(), route_exports15)) },
+      { pattern: new RegExp("^/api/orders$"), keys: [], load: () => Promise.resolve().then(() => (init_route16(), route_exports16)) },
+      { pattern: new RegExp("^/api/product-levels$"), keys: [], load: () => Promise.resolve().then(() => (init_route17(), route_exports17)) },
+      { pattern: new RegExp("^/api/products$"), keys: [], load: () => Promise.resolve().then(() => (init_route18(), route_exports18)) },
+      { pattern: new RegExp("^/api/providers$"), keys: [], load: () => Promise.resolve().then(() => (init_route19(), route_exports19)) },
+      { pattern: new RegExp("^/api/session$"), keys: [], load: () => Promise.resolve().then(() => (init_route20(), route_exports20)) },
+      { pattern: new RegExp("^/api/stock/movements/adjustments$"), keys: [], load: () => Promise.resolve().then(() => (init_route21(), route_exports21)) },
+      { pattern: new RegExp("^/api/stock/movements/receipts$"), keys: [], load: () => Promise.resolve().then(() => (init_route22(), route_exports22)) },
+      { pattern: new RegExp("^/api/stock/summary$"), keys: [], load: () => Promise.resolve().then(() => (init_route23(), route_exports23)) },
+      { pattern: new RegExp("^/api/treatment/batches$"), keys: [], load: () => Promise.resolve().then(() => (init_route24(), route_exports24)) },
+      { pattern: new RegExp("^/api/treatment/options$"), keys: [], load: () => Promise.resolve().then(() => (init_route25(), route_exports25)) },
+      { pattern: new RegExp("^/api/treatment/results$"), keys: [], load: () => Promise.resolve().then(() => (init_route26(), route_exports26)) },
+      { pattern: new RegExp("^/api/treatment$"), keys: [], load: () => Promise.resolve().then(() => (init_route27(), route_exports27)) },
+      { pattern: new RegExp("^/api/users$"), keys: [], load: () => Promise.resolve().then(() => (init_route28(), route_exports28)) },
+      { pattern: new RegExp("^/api/client-product-assets/([^/]+)/content$"), keys: ["id"], load: () => Promise.resolve().then(() => (init_route29(), route_exports29)) },
+      { pattern: new RegExp("^/api/client-product-assets/([^/]+)$"), keys: ["id"], load: () => Promise.resolve().then(() => (init_route30(), route_exports30)) },
+      { pattern: new RegExp("^/api/client-product-assets/([^/]+)/signed-url$"), keys: ["id"], load: () => Promise.resolve().then(() => (init_route31(), route_exports31)) },
+      { pattern: new RegExp("^/api/client-products/([^/]+)/assets$"), keys: ["id"], load: () => Promise.resolve().then(() => (init_route32(), route_exports32)) },
+      { pattern: new RegExp("^/api/client-products/([^/]+)$"), keys: ["id"], load: () => Promise.resolve().then(() => (init_route33(), route_exports33)) },
+      { pattern: new RegExp("^/api/clients/([^/]+)/products$"), keys: ["clientId"], load: () => Promise.resolve().then(() => (init_route34(), route_exports34)) },
+      { pattern: new RegExp("^/api/clients/([^/]+)$"), keys: ["clientId"], load: () => Promise.resolve().then(() => (init_route35(), route_exports35)) },
+      { pattern: new RegExp("^/api/logistics/routes/([^/]+)$"), keys: ["id"], load: () => Promise.resolve().then(() => (init_route36(), route_exports36)) },
+      { pattern: new RegExp("^/api/order-lines/([^/]+)/production-allocations$"), keys: ["id"], load: () => Promise.resolve().then(() => (init_route37(), route_exports37)) },
+      { pattern: new RegExp("^/api/orders/([^/]+)/drying$"), keys: ["id"], load: () => Promise.resolve().then(() => (init_route38(), route_exports38)) },
+      { pattern: new RegExp("^/api/orders/([^/]+)/history$"), keys: ["id"], load: () => Promise.resolve().then(() => (init_route39(), route_exports39)) },
+      { pattern: new RegExp("^/api/orders/([^/]+)/production-plan$"), keys: ["id"], load: () => Promise.resolve().then(() => (init_route40(), route_exports40)) },
+      { pattern: new RegExp("^/api/orders/([^/]+)$"), keys: ["id"], load: () => Promise.resolve().then(() => (init_route41(), route_exports41)) },
+      { pattern: new RegExp("^/api/orders/([^/]+)/shipments$"), keys: ["id"], load: () => Promise.resolve().then(() => (init_route42(), route_exports42)) },
+      { pattern: new RegExp("^/api/orders/([^/]+)/transport$"), keys: ["id"], load: () => Promise.resolve().then(() => (init_route43(), route_exports43)) },
+      { pattern: new RegExp("^/api/orders/([^/]+)/updates$"), keys: ["id"], load: () => Promise.resolve().then(() => (init_route44(), route_exports44)) },
+      { pattern: new RegExp("^/api/production-allocations/([^/]+)/complete$"), keys: ["id"], load: () => Promise.resolve().then(() => (init_route45(), route_exports45)) },
+      { pattern: new RegExp("^/api/production-allocations/([^/]+)/confirm$"), keys: ["id"], load: () => Promise.resolve().then(() => (init_route46(), route_exports46)) },
+      { pattern: new RegExp("^/api/production-allocations/([^/]+)/move$"), keys: ["id"], load: () => Promise.resolve().then(() => (init_route47(), route_exports47)) },
+      { pattern: new RegExp("^/api/production-allocations/([^/]+)/result$"), keys: ["id"], load: () => Promise.resolve().then(() => (init_route48(), route_exports48)) },
+      { pattern: new RegExp("^/api/products/([^/]+)$"), keys: ["id"], load: () => Promise.resolve().then(() => (init_route49(), route_exports49)) },
+      { pattern: new RegExp("^/api/providers/([^/]+)$"), keys: ["id"], load: () => Promise.resolve().then(() => (init_route50(), route_exports50)) },
+      { pattern: new RegExp("^/api/shipments/([^/]+)/reschedule$"), keys: ["id"], load: () => Promise.resolve().then(() => (init_route51(), route_exports51)) },
+      { pattern: new RegExp("^/api/shipments/([^/]+)$"), keys: ["id"], load: () => Promise.resolve().then(() => (init_route52(), route_exports52)) },
+      { pattern: new RegExp("^/api/shipments/([^/]+)/transition$"), keys: ["id"], load: () => Promise.resolve().then(() => (init_route53(), route_exports53)) },
+      { pattern: new RegExp("^/api/stock/([^/]+)$"), keys: ["productId"], load: () => Promise.resolve().then(() => (init_route54(), route_exports54)) },
+      { pattern: new RegExp("^/api/stock/movements/([^/]+)/reverse$"), keys: ["id"], load: () => Promise.resolve().then(() => (init_route55(), route_exports55)) },
+      { pattern: new RegExp("^/api/treatment/batches/([^/]+)/reverse$"), keys: ["id"], load: () => Promise.resolve().then(() => (init_route56(), route_exports56)) },
+      { pattern: new RegExp("^/api/treatment/batches/([^/]+)$"), keys: ["id"], load: () => Promise.resolve().then(() => (init_route57(), route_exports57)) },
+      { pattern: new RegExp("^/api/users/([^/]+)$"), keys: ["id"], load: () => Promise.resolve().then(() => (init_route58(), route_exports58)) },
+      { pattern: /^\/mcp$/, keys: [], load: () => Promise.resolve().then(() => (init_route59(), route_exports59)) },
+      { pattern: /^\/oauth\/authorize$/, keys: [], load: () => Promise.resolve().then(() => (init_route60(), route_exports60)) },
+      { pattern: /^\/oauth\/token$/, keys: [], load: () => Promise.resolve().then(() => (init_route61(), route_exports61)) },
+      { pattern: /^\/oauth\/register$/, keys: [], load: () => Promise.resolve().then(() => (init_route62(), route_exports62)) },
+      { pattern: /^\/\.well-known\/(oauth-authorization-server|openid-configuration)(\/.*)?$/, keys: [], load: () => Promise.resolve().then(() => (init_route63(), route_exports63)) },
+      { pattern: /^\/\.well-known\/oauth-protected-resource(\/.*)?$/, keys: [], load: () => Promise.resolve().then(() => (init_route64(), route_exports64)) }
     ];
   }
 });
@@ -7676,11 +8429,23 @@ var router_exports = {};
 __export(router_exports, {
   dispatch: () => dispatch
 });
+async function audited(actor, request, pathname, run) {
+  if (!writes(request, pathname)) return run();
+  const pending = await prepareChange(request, pathname);
+  const response = await run();
+  if (response.ok) {
+    const data = response.headers.get("content-type")?.includes("application/json") ? await response.clone().json().catch(() => null) : null;
+    await describeChange(pending, data).then((change) => recordChange(actor, change)).catch((error) => console.error("No se pudo describir el cambio:", error));
+  }
+  return response;
+}
 async function dispatch(request, pathOverride) {
   const pathname = pathOverride ?? new URL(request.url).pathname;
   const route = routes.find((item) => item.pattern.test(pathname));
   if (!route) return Response.json({ error: "Ruta no encontrada." }, { status: 404 });
   try {
+    const access = await guard(request, pathname);
+    if ("response" in access) return access.response;
     const match = route.pattern.exec(pathname);
     const params = Object.fromEntries(route.keys.map((key, index) => [key, decodeURIComponent(match[index + 1])]));
     const module = await route.load();
@@ -7689,7 +8454,12 @@ async function dispatch(request, pathOverride) {
       const allow = ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"].filter((method) => typeof module[method] === "function").join(", ");
       return new Response(null, { status: 405, headers: { Allow: allow } });
     }
-    return await handler(request, { params: Promise.resolve(params) });
+    const run = async () => handler(request, { params: Promise.resolve(params) });
+    const response = await (access.actor ? runAs(access.actor, () => audited(access.actor, request, pathname, run)) : run());
+    if (!pathname.startsWith("/api/") || response.headers.has("cache-control")) return response;
+    const headers2 = new Headers(response.headers);
+    headers2.set("Cache-Control", "private, no-store");
+    return new Response(response.body, { status: response.status, statusText: response.statusText, headers: headers2 });
   } catch (error) {
     console.error(`Error en ${request.method} ${pathname}:`, error);
     return Response.json({ error: "No se pudo completar la operaci\xF3n." }, { status: 500 });
@@ -7697,6 +8467,10 @@ async function dispatch(request, pathOverride) {
 }
 var init_router = __esm({
   "server/router.ts"() {
+    init_access();
+    init_audit();
+    init_changes();
+    init_guard();
     init_route_map();
   }
 });

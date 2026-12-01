@@ -4,11 +4,11 @@
  * Claude en el celular y en la web solo se conecta a servidores remotos mediante OAuth (no admite un
  * encabezado con token propio). Este módulo permite que esa conexión funcione sin guardar nada: los
  * códigos, los tokens y los clientes registrados son datos firmados con HMAC. La clave se deriva del
- * token del MCP, de modo que rotar MCP_TOKEN cierra todas las sesiones abiertas.
+ * ACCESS_SECRET (o, si no está, del token del MCP): rotarla cierra todas las sesiones abiertas.
  */
 import { createHash, createHmac, timingSafeEqual } from "node:crypto";
+import { personById, same, sharedPerson, type Person } from "../auth/access";
 
-export type Scope = "write" | "read";
 export type Signed = Record<string, unknown> & { t: string; exp?: number };
 
 const ACCESS_SECONDS = 12 * 3600;
@@ -19,11 +19,11 @@ const b64 = (value: Buffer | string) => Buffer.from(value).toString("base64url")
 const now = () => Math.floor(Date.now() / 1000);
 
 function secret() {
-  const base = process.env.MCP_TOKEN?.trim() || process.env.MCP_READ_TOKEN?.trim();
+  const base = process.env.ACCESS_SECRET?.trim() || process.env.MCP_TOKEN?.trim() || process.env.MCP_READ_TOKEN?.trim();
   return base ? createHmac("sha256", "oauth-v1").update(base).digest() : null;
 }
 
-/** OAuth solo existe cuando hay tokens configurados; sin ellos el MCP es de solo lectura abierta. */
+/** OAuth y las sesiones solo existen cuando hay una clave configurada. */
 export function oauthEnabled() {
   return secret() !== null;
 }
@@ -50,37 +50,33 @@ export function verify(token: string, type: string): Signed | null {
   } catch { return null; }
 }
 
-export function issueTokens(scope: Scope, clientId: string) {
+export function issueTokens(person: Person, clientId: string) {
   return {
-    access_token: sign({ t: "access", scope }, ACCESS_SECONDS),
+    access_token: sign({ t: "access", scope: person.scope, id: person.id, v: person.version }, ACCESS_SECONDS),
     token_type: "Bearer",
     expires_in: ACCESS_SECONDS,
-    refresh_token: sign({ t: "refresh", scope, cid: clientId }, REFRESH_SECONDS),
+    refresh_token: sign({ t: "refresh", scope: person.scope, id: person.id, v: person.version, cid: clientId }, REFRESH_SECONDS),
     scope: "mcp",
   };
 }
 
-function same(a: string, b?: string) {
-  if (!a || !b) return false;
-  const left = Buffer.from(a), right = Buffer.from(b);
-  return left.length === right.length && timingSafeEqual(left, right);
-}
-
-/** Código que escribe la persona en la pantalla de autorización. */
-export function accessForCode(code: string): Scope | null {
-  const typed = code.trim();
-  if (same(typed, process.env.MCP_PASSWORD?.trim()) || same(typed, process.env.MCP_TOKEN?.trim())) return "write";
-  if (same(typed, process.env.MCP_READ_TOKEN?.trim())) return "read";
-  return null;
+/**
+ * Persona detrás de un token firmado. Los emitidos antes de los usuarios no traen identidad:
+ * valen como acceso compartido mientras MCP_PASSWORD siga configurada.
+ */
+export async function personForToken(payload: Signed | null): Promise<Person | null> {
+  if (!payload) return null;
+  if (payload.id !== undefined && payload.id !== "") return personById(payload.id, payload.v);
+  if (!process.env.MCP_PASSWORD?.trim()) return null;
+  return payload.scope === "write" || payload.scope === "read" ? sharedPerson(payload.scope) : null;
 }
 
 /** Permiso que da un Bearer del MCP: token fijo o token OAuth firmado. */
-export function accessForBearer(sent: string): Scope | null {
+export async function personForBearer(sent: string): Promise<Person | null> {
   if (!sent) return null;
-  if (same(sent, process.env.MCP_TOKEN?.trim())) return "write";
-  if (same(sent, process.env.MCP_READ_TOKEN?.trim())) return "read";
-  const access = verify(sent, "access");
-  return access?.scope === "write" ? "write" : access?.scope === "read" ? "read" : null;
+  if (same(sent, process.env.MCP_TOKEN?.trim())) return sharedPerson("write");
+  if (same(sent, process.env.MCP_READ_TOKEN?.trim())) return sharedPerson("read");
+  return personForToken(verify(sent, "access"));
 }
 
 const TRUSTED_HOSTS: Array<{ host: string; name: string }> = [

@@ -15,7 +15,7 @@ export type RouteState = {
   initialSecaderoView?: SecaderoWorkspaceView;
 };
 
-const sections = new Set<DashboardSection>(["inicio", "calendario", "pedidos", "historial", "productos", "niveles", "clientes", "proveedores", "produccion", "stock", "secadero", "logistica"]);
+const sections = new Set<DashboardSection>(["inicio", "calendario", "pedidos", "historial", "productos", "niveles", "clientes", "proveedores", "produccion", "stock", "secadero", "logistica", "logs", "usuarios"]);
 
 const subpages: Record<string, Omit<RouteState, "href">> = {
   "/produccion-real": { initialSection: "produccion", initialProductionView: "weekly" },

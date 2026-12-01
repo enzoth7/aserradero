@@ -1,9 +1,9 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
-import { apiTool, cantidad, clean, fecha, identificador, momento, RESPONSABLE, type ToolContext } from "./kit";
+import { apiTool, cantidad, clean, fecha, identificador, momento, responsableActual, type ToolContext } from "./kit";
 
 const enc = (value: string | number) => encodeURIComponent(String(value));
-const responsable = z.string().min(1).optional().describe(`Quién lo hace. Si se omite, se registra «${RESPONSABLE}».`);
+const responsable = z.string().min(1).optional().describe("Quién lo hace. Si se omite, se registra la persona conectada.");
 const lineasViaje = z.array(z.object({
   lineaId: z.string().min(1).describe("ID de la línea del pedido (de detalle_pedido)."),
   cantidad: cantidad("Unidades que van en este viaje."),
@@ -49,7 +49,7 @@ export function registerLogisticsTools(server: McpServer, context: ToolContext) 
       path: `/api/orders/${enc(args.pedidoId)}/shipments`,
       body: clean({
         plannedDate: args.fecha, transportSource: args.origenTransporte, transportProviderId: args.transportistaId,
-        responsible: args.responsable ?? RESPONSABLE, lines: args.lineas.map((line) => ({ orderLineId: line.lineaId, plannedQuantity: line.cantidad })),
+        responsible: args.responsable ?? responsableActual(), lines: args.lineas.map((line) => ({ orderLineId: line.lineaId, plannedQuantity: line.cantidad })),
       }),
     }),
     summary: "Viaje creado.",
@@ -74,7 +74,7 @@ export function registerLogisticsTools(server: McpServer, context: ToolContext) 
       path: `/api/shipments/${enc(args.viajeId)}`,
       body: clean({
         plannedDate: args.fecha, transportSource: args.origenTransporte, transportProviderId: args.transportistaId,
-        responsible: args.responsable ?? RESPONSABLE, lines: args.lineas.map((line) => ({ orderLineId: line.lineaId, plannedQuantity: line.cantidad })),
+        responsible: args.responsable ?? responsableActual(), lines: args.lineas.map((line) => ({ orderLineId: line.lineaId, plannedQuantity: line.cantidad })),
       }),
     }),
     summary: "Viaje actualizado.",
@@ -98,7 +98,7 @@ export function registerLogisticsTools(server: McpServer, context: ToolContext) 
       method: "POST",
       path: `/api/shipments/${enc(args.viajeId)}/transition`,
       body: clean({
-        nextStatus: args.estado, remittance: args.remito, sharedRemittanceReason: args.motivoRemitoCompartido, responsible: args.responsable ?? RESPONSABLE,
+        nextStatus: args.estado, remittance: args.remito, sharedRemittanceReason: args.motivoRemitoCompartido, responsible: args.responsable ?? responsableActual(),
         loadedLines: args.cargaReal?.map((line) => ({ shipmentLineId: String(line.lineaViajeId), loadedQuantity: line.cantidad })),
         deliveredLines: args.entregaReal?.map((line) => ({ shipmentLineId: String(line.lineaViajeId), deliveredQuantity: line.cantidad })),
       }),
@@ -121,7 +121,7 @@ export function registerLogisticsTools(server: McpServer, context: ToolContext) 
     request: (args) => ({
       method: "POST",
       path: `/api/shipments/${enc(args.viajeId)}/reschedule`,
-      body: clean({ newDate: args.nuevaFecha, reason: args.motivo, note: args.nota, responsible: args.responsable ?? RESPONSABLE }),
+      body: clean({ newDate: args.nuevaFecha, reason: args.motivo, note: args.nota, responsible: args.responsable ?? responsableActual() }),
     }),
     summary: "Viaje reprogramado.",
   });
@@ -152,7 +152,7 @@ export function registerLogisticsTools(server: McpServer, context: ToolContext) 
       body: clean({
         id: args.salidaId, mode: args.modo, plannedDate: args.fecha, shipmentId: args.viajeId, providerId: args.proveedorId,
         vehicleId: args.vehiculoId, driverId: args.choferId, plannedStartAt: args.salida, plannedEndAt: args.regreso, status: args.estado,
-        destinationAddress: args.direccionDestino, note: args.nota, responsible: args.responsable ?? RESPONSABLE,
+        destinationAddress: args.direccionDestino, note: args.nota, responsible: args.responsable ?? responsableActual(),
       }),
     }),
     summary: "Salida guardada.",

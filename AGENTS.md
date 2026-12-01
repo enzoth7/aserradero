@@ -60,6 +60,12 @@ Estas reglas se aplican a todas las pantallas del dashboard y deben verificarse 
 
 - Para el atributo de tratamiento de un producto, usar siempre «Con HT» o «Sin HT». En el seguimiento del proceso, usar «HT» y «Pendiente de HT». No presentar «marcado» como sinónimo de HT en textos visibles, aunque los registros históricos o identificadores internos conserven ese nombre.
 
+## Usuarios y Logs
+
+- La API niega todo sin sesión. No agregar rutas públicas bajo `/api/`.
+- Toda operación nueva que modifique datos lleva su regla en `app/auth/changes.ts`.
+- Toda migración que modifique datos agrega una fila en `audit_log` como Sistema (`user_id = 'sistema'`, `user_name = 'Sistema'`, `via = 'sistema'`, `kind = 'change'`) con un resumen de lo que cambió.
+
 ## Campos por tipo de producto
 
 Cada tipo muestra y guarda únicamente los niveles de su hoja en la planilla PRODUCTOS. El pallet usa todos. El bin no lleva corte de esquina. La parrilla (tipo interno `Piso`) lleva medida, corte de esquina, terminación y tratamiento. La regla vive en `levelAppliesToKind` (`app/classification.ts`) y la respetan el formulario y la API. El tamaño logístico se puede indicar en los tres tipos.
