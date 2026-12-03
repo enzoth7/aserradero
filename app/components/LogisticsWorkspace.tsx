@@ -171,9 +171,16 @@ function PlanModal({ order, snapshot, onClose, onSaved, onError, initialShipment
     }
     setStep((step + 1) as 1 | 2);
   };
+  // Los pasos se pueden recorrer libremente; solo se valida lo necesario para llegar al paso elegido.
+  const goToStep = (target: 0 | 1 | 2) => {
+    setError("");
+    if (target > 0 && !transportSelected) { setError("Elegí el transporte para continuar."); return; }
+    if (target === 2 && !selectedQuantity) { setError("Indicá cuántos palets vas a enviar."); setStep(1); return; }
+    setStep(target);
+  };
   return <ModalShell title="Asignar transporte" onClose={onClose} className="logistics-plan-modal">
     <form className="logistics-form" onSubmit={submit}>
-      <nav className="logistics-steps" aria-label="Pasos para asignar transporte">{["Transporte", "Carga", "Revisión"].map((label, index) => <button key={label} type="button" className={step === index ? "active" : ""} aria-current={step === index ? "step" : undefined} disabled={index > step} onClick={() => setStep(index as 0 | 1 | 2)}><span>{index + 1}</span>{label}</button>)}</nav>
+      <nav className="logistics-steps" aria-label="Pasos para asignar transporte">{["Transporte", "Carga", "Revisión"].map((label, index) => <button key={label} type="button" className={step === index ? "active" : ""} aria-current={step === index ? "step" : undefined} disabled={index > 0 && !transportSelected} onClick={() => goToStep(index as 0 | 1 | 2)}><span>{index + 1}</span>{label}</button>)}</nav>
       <div className="logistics-wizard-layout"><div className="logistics-wizard-main">
       {step === 0 && <><div className="logistics-step-heading"><h3>¿Cómo lo vas a transportar?</h3></div>
       {availableShipments.length > 0 && <label className="logistics-trip-select">Salida<select value={shipmentId} onChange={(event) => { const next = event.target.value; setShipmentId(next); const selected = availableShipments.find((item) => String(item.id) === next); const selectedRun = snapshot.runs.find((item) => String(item.shipmentId) === next); setMode(selectedRun?.mode === "customer_pickup" ? "customer_pickup" : selected?.transportSource ?? order.transportSource ?? "internal"); setProviderId(selected?.transportProviderId ?? order.transportProviderId ?? ""); setVehicleId(selectedRun?.vehicleId ?? ""); setDriverId(selectedRun?.driverId ?? ""); setManualCapacity(selected ? String(selected.lines.reduce((sum, line) => sum + line.plannedQuantity, 0)) : ""); setDate(selected?.plannedDate ?? dateKey()); setStart(timeValue(selectedRun?.plannedStartAt)); setQuantities(Object.fromEntries(order.lines.map((line) => [line.id, selected?.lines.find((item) => item.orderLineId === line.id)?.plannedQuantity ?? 0]))); }}>
@@ -334,8 +341,9 @@ function CalendarView({ snapshot, reload, onOpenOrder, onChanged }: { snapshot: 
     const editable = [...shipments].filter((shipment) => shipment.status === "planned").sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))[0];
     const ready = order.lines.reduce((sum, line) => sum + readyToPlan(order, line.id, snapshot), 0);
     const inTransit = shipments.some((shipment) => ["loaded", "dispatched"].includes(shipment.status));
-    const complete = order.pending === 0;
-    return [{ order, shipments, latest, editable, ready, inTransit, complete }];
+    const delivered = Math.max(order.delivered ?? 0, shipments.flatMap((shipment) => shipment.lines).reduce((sum, line) => sum + line.deliveredQuantity, 0));
+    const complete = order.pending === 0 || delivered >= order.requested;
+    return [{ order, shipments, latest, editable, ready, inTransit, complete, delivered }];
   }).sort((a, b) => b.latest.updatedAt.localeCompare(a.latest.updatedAt)).slice(0, 12);
   const saveReschedule = async (event: FormEvent) => {
     event.preventDefault(); if (!reschedule) return; setError("");
@@ -380,7 +388,7 @@ function CalendarView({ snapshot, reload, onOpenOrder, onChanged }: { snapshot: 
   const draggedLegacy = dragging.startsWith("shipment:") ? legacy.find((item) => String(item.shipment.id) === dragging.slice(9)) : undefined;
   const draggedDay = draggedRun?.plannedDate ?? draggedLegacy?.shipment.plannedDate;
   const renderRun = (run: LogisticsRun, laneId: string) => {
-    const warnings = tripWarnings(run, snapshot.runs, snapshot.settings);
+    const warnings = run.status === "planned" ? tripWarnings(run, snapshot.runs, snapshot.settings) : [];
     const id = String(run.id);
     const dragKey = `run:${id}`;
     const shipment = snapshot.orders.flatMap((order) => order.shipments ?? []).find((item) => String(item.id) === String(run.shipmentId));
@@ -415,8 +423,8 @@ function CalendarView({ snapshot, reload, onOpenOrder, onChanged }: { snapshot: 
   {recentlyPlanned.length > 0 && <section className="module-surface production-planned-section" aria-labelledby="transport-planned-title">
     <header className="phase-header"><div><h2 id="transport-planned-title">Transportes planificados</h2></div><span className="count-pill">{recentlyPlanned.length} {recentlyPlanned.length === 1 ? "pedido" : "pedidos"}</span></header>
     <div className="production-table-wrap"><table className="production-planned-table logistics-planned-table" data-column-filters="off">
-      <thead><tr><th scope="col">Cliente</th><th scope="col">Salida</th><th scope="col">Entrega</th><th scope="col" className="num">Pedido</th><th scope="col" className="num">Planificado</th><th scope="col" className="num">Listo para enviar</th><th scope="col">Estado</th><th scope="col"><span className="sr-only">Acciones</span></th></tr></thead>
-      <tbody>{recentlyPlanned.map(({ order, shipments, editable, ready, inTransit, complete }) => {
+      <thead><tr><th scope="col">Cliente</th><th scope="col">Salida</th><th scope="col">Entrega</th><th scope="col" className="num">Pedido</th><th scope="col" className="num">Planificado</th><th scope="col" className="num">Entregado</th><th scope="col" className="num">Listo para enviar</th><th scope="col">Estado</th><th scope="col"><span className="sr-only">Acciones</span></th></tr></thead>
+      <tbody>{recentlyPlanned.map(({ order, shipments, editable, ready, inTransit, complete, delivered }) => {
         const dates = [...new Set(shipments.map((shipment) => shipment.plannedDate))].sort();
         const planned = shipments.reduce((sum, shipment) => sum + shipment.lines.reduce((lineSum, line) => lineSum + (line.loadedQuantity ?? line.plannedQuantity), 0), 0);
         return <tr key={order.id}>
@@ -425,8 +433,9 @@ function CalendarView({ snapshot, reload, onOpenOrder, onChanged }: { snapshot: 
           <td>{shortDate(getOrderRequestedDate(order))}</td>
           <td className="num">{number.format(order.requested)}</td>
           <td className="num">{number.format(planned)}</td>
+          <td className="num">{number.format(delivered)}</td>
           <td className="num">{number.format(ready)}</td>
-          <td><span className={`status-badge ${complete || inTransit ? "shipped" : "planned"}`}>{complete ? "Entregado" : inTransit ? "En viaje" : "Planificado"}</span></td>
+          <td><span className={`status-badge ${complete || delivered > 0 || inTransit ? "shipped" : "planned"}`}>{complete ? "Entregado" : inTransit ? "En viaje" : delivered > 0 ? "Entregado parcial" : "Planificado"}</span></td>
           <td className="planned-actions">
             {ready > 0 && <button type="button" className="od-icon-button" onClick={() => setCalendarOrder(order)} aria-label={`Planificar otra salida de ${order.client}`} title={`Planificar otra salida (${number.format(ready)} listos)`}><Plus size={18} aria-hidden="true" /></button>}
             {editable ? <button type="button" className="od-icon-button" onClick={() => setQueueSelection({ order, shipmentId: String(editable.id) })} aria-label={`Replanificar salida de ${order.client}`} title="Replanificar"><CalendarClock size={18} aria-hidden="true" /></button>

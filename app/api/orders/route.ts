@@ -25,8 +25,8 @@ export async function POST(request: Request) {
   // Compatibilidad: integraciones viejas envían un único producto con clientProductId + requested.
   const rawLines = Array.isArray(payload.lines) ? payload.lines : payload.clientProductId !== undefined ? [{ clientProductId: payload.clientProductId, quantity: payload.requested }] : [];
   const lines = rawLines
-    .map((line) => ({ clientProductId: line.clientProductId, quantity: Number(line.quantity) }))
-    .filter((line): line is { clientProductId: number | string; quantity: number } => (typeof line.clientProductId === "number" || typeof line.clientProductId === "string") && Number.isInteger(line.quantity) && line.quantity > 0);
+    .map((line) => ({ clientProductId: line.clientProductId, quantity: Number(line.quantity), fromStock: (line as { fromStock?: unknown }).fromStock === undefined ? undefined : Number((line as { fromStock?: unknown }).fromStock) }))
+    .filter((line): line is { clientProductId: number | string; quantity: number; fromStock: number | undefined } => (typeof line.clientProductId === "number" || typeof line.clientProductId === "string") && Number.isInteger(line.quantity) && line.quantity > 0);
   const orderDate = typeof payload.orderDate === "string" && isoDate.test(payload.orderDate) ? payload.orderDate : "";
   const plannedDate = typeof payload.plannedDate === "string" && isoDate.test(payload.plannedDate) ? payload.plannedDate : "";
   const requiredOperations: CapacityOperation[] = Array.isArray(payload.requiredOperations) ? payload.requiredOperations.filter((item): item is CapacityOperation => operations.includes(item as CapacityOperation)) : [];
@@ -43,6 +43,7 @@ export async function POST(request: Request) {
       deliveryDateNote: typeof payload.deliveryDateNote === "string" ? payload.deliveryDateNote : undefined,
       notes: typeof payload.notes === "string" ? payload.notes : undefined,
       requiredOperations: requiredOperations.length ? ["assembly", ...requiredOperations.filter((item) => item !== "assembly")] : ["assembly"],
+      clientSiteId: typeof (payload as { clientSiteId?: unknown }).clientSiteId === "string" || typeof (payload as { clientSiteId?: unknown }).clientSiteId === "number" ? (payload as { clientSiteId: string | number }).clientSiteId : undefined,
     });
     return Response.json({ order }, { status: 201 });
   } catch (error) {

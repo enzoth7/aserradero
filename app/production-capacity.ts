@@ -1,4 +1,4 @@
-import type { OperationOrder, ProductionAllocationStatus } from "./data.ts";
+import type { OperationOrder, ProductionAllocation, ProductionAllocationStatus, StockProductionAllocation } from "./data.ts";
 
 export type ProductionResourceType = "internal_factory" | "internal_crew" | "external_supplier";
 export type ProductionLoadStatus = "normal" | "stretched" | "overloaded" | "missing_rule";
@@ -58,7 +58,12 @@ export type ProductionAssignmentSummary = {
   completionNote?: string;
   normalUnitsPerDay?: number;
   maximumUnitsPerDay?: number;
+  /** Producción por adelantado, sin pedido: el resultado entra a stock. */
+  forStock?: boolean;
 };
+
+/** Identificador fijo con el que se muestran las asignaciones de producción para stock. */
+export const STOCK_PRODUCTION_ORDER_ID = "stock";
 
 export type ProductionResourceDay = {
   resource: ProductionResource;
@@ -116,6 +121,7 @@ export function buildProductionCapacity(input: {
   rules: ProductionCapacityRule[];
   products: ProductionProduct[];
   orders: OperationOrder[];
+  stockAllocations?: StockProductionAllocation[];
 }): ProductionCapacitySnapshot {
   const resources = [...input.resources].sort((left, right) => left.displayOrder - right.displayOrder || left.name.localeCompare(right.name, "es"));
   const producedByDate = new Map<string, number>();
@@ -127,15 +133,29 @@ export function buildProductionCapacity(input: {
       }
     }
   }
+  for (const allocation of input.stockAllocations ?? []) {
+    if (allocation.status !== "completed" || !allocation.actualDate || !allocation.actualQuantity) continue;
+    producedByDate.set(allocation.actualDate, (producedByDate.get(allocation.actualDate) ?? 0) + Math.max(allocation.actualQuantity, 0));
+  }
+  // La producción para stock se muestra como una asignación más, con «Stock» en lugar del cliente.
+  const stockEntries = (input.stockAllocations ?? []).map((allocation) => ({
+    order: { id: STOCK_PRODUCTION_ORDER_ID, reference: "Producción para stock", client: "Stock" },
+    line: { id: `stock-${allocation.id}`, productId: allocation.productId, clientProductId: undefined, product: allocation.productName },
+    allocation: { ...allocation, orderLineId: `stock-${allocation.id}` } as ProductionAllocation,
+    forStock: true,
+  }));
   const days = datesBetween(input.from, input.to).map<ProductionCapacityDay>((date) => {
-    const rawAssignments = input.orders.flatMap((order) => order.lines.flatMap((line) => (line.productionAllocations ?? [])
+    const rawAssignments = [...input.orders.flatMap((order) => order.lines.flatMap((line) => (line.productionAllocations ?? [])
       .filter((allocation) => allocation.status !== "cancelled" && allocation.plannedDate === date)
-      .map((allocation) => ({ order, line, allocation }))));
+      .map((allocation) => ({ order, line, allocation, forStock: false })))),
+    ...stockEntries.filter((entry) => entry.allocation.status !== "cancelled" && entry.allocation.plannedDate === date)];
 
-    const summaries = rawAssignments.map<ProductionAssignmentSummary>(({ order, line, allocation }) => {
+    const summaries = rawAssignments.map<ProductionAssignmentSummary>(({ order, line, allocation, forStock }) => {
       const resourceId = allocation.productionResourceId;
+      // Sin cliente, la producción para stock usa las reglas del producto en ese recurso.
       const applicableRules = resourceId && line.clientProductId
         ? input.rules.filter((rule) => sameId(rule.resourceId, resourceId) && sameId(rule.clientProductId, line.clientProductId) && rule.productId === line.productId && ruleIsCurrent(rule, date))
+        : resourceId && forStock ? input.rules.filter((rule) => sameId(rule.resourceId, resourceId) && rule.productId === line.productId && ruleIsCurrent(rule, date)).sort((left, right) => right.normalUnitsPerDay - left.normalUnitsPerDay).slice(0, 1)
         : [];
       const storedRule = applicableRules.find((rule) => sameId(rule.id, allocation.capacityRuleId))
         ?? (allocation.status !== "draft" ? input.rules.find((rule) => sameId(rule.id, allocation.capacityRuleId)) : undefined);
@@ -167,6 +187,7 @@ export function buildProductionCapacity(input: {
         completionNote: allocation.completionNote,
         normalUnitsPerDay: rule?.normalUnitsPerDay,
         maximumUnitsPerDay: rule?.maximumUnitsPerDay,
+        forStock: forStock || undefined,
       };
     });
 

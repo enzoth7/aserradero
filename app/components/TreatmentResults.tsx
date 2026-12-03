@@ -72,13 +72,15 @@ export default function TreatmentResults({ orders, products, productsRequiringTr
       if (planned === 0 && !actual && !missed) return [];
       return [{
         order, line, planned, actual, missed,
-        canRecord: day <= today && !isOrderClosed(order) && actual < planned,
+        // Se puede registrar el resultado aunque la fecha prevista sea futura: el HT real se carga con la fecha en que se hizo.
+        canRecord: !isOrderClosed(order) && actual < planned,
+        due: day <= today,
       }];
     }));
     return { day, rows };
   });
   const days = dayRows[6].rows.length ? dayRows : dayRows.slice(0, 6);
-  const pending = days.reduce((sum, { rows }) => sum + rows.filter((row) => row.canRecord && !row.missed).length, 0);
+  const pending = days.reduce((sum, { rows }) => sum + rows.filter((row) => row.canRecord && row.due && !row.missed).length, 0);
   const tableRows = days.flatMap(({ day, rows }) => rows.map((row) => ({ day, ...row })));
   return <section className="module-surface production-weekly-panel logistics-panel treatment-results" aria-labelledby="treatment-results-title">
     <header>

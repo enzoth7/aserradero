@@ -16,7 +16,7 @@ export default function ProductionResultModal({ assignment, onClose, onSaved }: 
   const [quantity, setQuantity] = useState(String(assignment.plannedQuantity));
   const today = new Intl.DateTimeFormat("en-CA", { timeZone: "America/Montevideo", year: "numeric", month: "2-digit", day: "2-digit" }).format(new Date());
   const [date, setDate] = useState(() => assignment.plannedDate <= today ? assignment.plannedDate : today);
-  const [destination, setDestination] = useState<"client" | "stock">("client");
+  const [destination, setDestination] = useState<"client" | "stock">(assignment.forStock ? "stock" : "client");
   const [note, setNote] = useState("");
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
@@ -58,15 +58,15 @@ export default function ProductionResultModal({ assignment, onClose, onSaved }: 
       <label>Fecha real<input type="date" value={date} max={today} onChange={(event) => setDate(event.target.value)} required /></label>
       {produced && <>
         <label>Unidades producidas<input type="number" min="1" step="1" value={quantity} onChange={(event) => setQuantity(event.target.value)} required /></label>
-        <fieldset className="production-result-choice">
+        {!assignment.forStock && <fieldset className="production-result-choice">
           <legend>Asignación del stock producido</legend>
           <button type="button" className={destination === "client" ? "selected" : ""} aria-pressed={destination === "client"} onClick={() => setDestination("client")}>Para {assignment.client}</button>
           <button type="button" className={destination === "stock" ? "selected" : ""} aria-pressed={destination === "stock"} onClick={() => setDestination("stock")}>Stock general</button>
-        </fieldset>
+        </fieldset>}
       </>}
       <label>Observación opcional<textarea rows={2} value={note} onChange={(event) => setNote(event.target.value)} /></label>
       {actual < assignment.plannedQuantity && <p className="production-result-balance">Faltaron {number.format(assignment.plannedQuantity - actual)} unidades de esta asignación.</p>}
-      {produced && <p className="production-result-balance">Toda la producción entra al stock físico. {destination === "client" ? `Estas unidades quedan asignadas a ${assignment.client}.` : "Estas unidades quedan sin asignar a un pedido."}</p>}
+      {produced && <p className="production-result-balance">Toda la producción entra al stock físico. {assignment.forStock ? "Es producción para stock: queda disponible para cualquier pedido." : destination === "client" ? `Estas unidades quedan asignadas a ${assignment.client}.` : "Estas unidades quedan sin asignar a un pedido."}</p>}
       <FieldError id="production-result-error">{error}</FieldError>
       <div className="modal-actions"><button type="button" className="secondary-button" onClick={onClose}>Cancelar</button><AsyncButton type="submit" className="primary-button" loading={saving}>Guardar resultado</AsyncButton></div>
     </form>

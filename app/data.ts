@@ -29,6 +29,13 @@ export interface ProductionAllocation {
   updatedAt: string;
 }
 
+/** Producción por adelantado: se planifica sin pedido y el resultado entra directo a stock. */
+export type StockProductionAllocation = Omit<ProductionAllocation, "orderLineId" | "resultDestination"> & {
+  productId: string;
+  productName: string;
+  resultDestination?: "stock";
+};
+
 export interface ShipmentLine {
   id: number | string;
   shipmentId: number | string;
@@ -89,6 +96,15 @@ export interface OrderLine {
   productionAllocations?: ProductionAllocation[];
   /** Unidades de esta línea programadas en el secadero, por día. */
   dryingAllocations?: Array<{ date: string; quantity: number }>;
+  /** Unidades tomadas del stock al crear el pedido que ya no necesitan HT: van directo a logística. */
+  stockReadyQuantity?: number;
+  /** Unidades tomadas del stock sin HT que todavía necesitan HT: van directo al secadero. */
+  stockPendingQuantity?: number;
+}
+
+/** Unidades de la línea que salen de stock y no hay que producir. */
+export function lineFromStock(line: Pick<OrderLine, "stockReadyQuantity" | "stockPendingQuantity">) {
+  return Math.max(line.stockReadyQuantity ?? 0, 0) + Math.max(line.stockPendingQuantity ?? 0, 0);
 }
 
 export interface OperationOrder {
@@ -130,6 +146,8 @@ export interface OperationOrder {
   action: string;
   remittance?: string;
   deliveryAddress?: string;
+  /** Planta de entrega elegida cuando el cliente tiene más de una; sin valor es la dirección principal. */
+  clientSiteId?: number | string;
   notes?: string;
   deliveryStatus?: DeliveryStatus;
   dispatchedAt?: string;
@@ -182,11 +200,11 @@ export function getOrderPalletStages(order: OperationOrder) {
     const fromProduction = (line.productionAllocations ?? [])
       .filter((allocation) => allocation.status === "completed" && allocation.resultDestination !== "stock")
       .reduce((sum, allocation) => sum + Math.max(allocation.actualQuantity ?? allocation.plannedQuantity, 0), 0);
-    const lineProduced = Math.min(Math.max(fromProduction, line.readyReservedQuantity ?? 0), line.quantity);
+    const lineProduced = Math.min(Math.max(fromProduction + lineFromStock(line), line.readyReservedQuantity ?? 0), line.quantity);
     produced += lineProduced;
     if (lineRequiresHeat(line)) {
       heatProduced += lineProduced;
-      heatTreated += Math.min(line.treatedQuantity ?? 0, lineProduced);
+      heatTreated += Math.min((line.treatedQuantity ?? 0) + Math.max(line.stockReadyQuantity ?? 0, 0), lineProduced);
     }
   }
   const shipments = (order.shipments ?? []).filter((shipment) => shipment.status !== "cancelled");

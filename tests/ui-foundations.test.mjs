@@ -81,8 +81,8 @@ test("stock deja la información secundaria en el detalle", async () => {
   assert.doesNotMatch(mainTable, /<th>Próxima entrega<\/th>/);
   assert.match(source, /<strong>Movimientos<\/strong>/);
   assert.match(source, /stock-detail-section/);
-  assert.match(source, /aria-pressed=\{summaryFilter === field\}/);
-  assert.match(source, /row\[summaryFilter\] > 0/);
+  assert.match(source, /aria-pressed=\{summaryFilter === column\}/);
+  assert.match(source, /stockPlantQuantity\(row, summaryFilter\) > 0/);
 });
 
 test("los indicadores de pedidos funcionan como filtros accesibles", async () => {

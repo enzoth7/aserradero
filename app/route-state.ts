@@ -22,6 +22,7 @@ const subpages: Record<string, Omit<RouteState, "href">> = {
   "/recursos": { initialSection: "produccion", initialProductionView: "resources" },
   "/reglas-produccion": { initialSection: "produccion", initialProductionView: "rules" },
   "/stock-pamer": { initialSection: "stock", initialStockView: "pamer" },
+  "/stock-clientes": { initialSection: "stock", initialStockView: "clients" },
   "/movimientos": { initialSection: "stock", initialStockView: "movements" },
   "/registro-ht": { initialSection: "secadero", initialSecaderoView: "registry" },
   "/reglas-secadero": { initialSection: "secadero", initialSecaderoView: "rules" },
@@ -32,7 +33,7 @@ const subpages: Record<string, Omit<RouteState, "href">> = {
 
 const legacyViews: Record<string, Record<string, string>> = {
   "/produccion": { semanal: "/produccion-real", recursos: "/recursos", configuracion: "/recursos", excepciones: "/recursos", reglas: "/reglas-produccion", marcado: "/registro-ht" },
-  "/stock": { pamer: "/stock-pamer", movimientos: "/movimientos" },
+  "/stock": { pamer: "/stock-pamer", clientes: "/stock-clientes", movimientos: "/movimientos" },
   "/secadero": { registro: "/registro-ht", reglas: "/reglas-secadero" },
   "/logistica": { viajes: "/viajes", mapa: "/mapa-logistica", limites: "/limites-logistica" },
 };

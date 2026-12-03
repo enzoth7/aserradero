@@ -251,8 +251,10 @@ export async function saveLogisticsRun(payload: Row) {
     throw new Error("Vehículo o chofer no encontrado.");
   const provider = mode === "supplier_pickup" ? (await getProviders()).find((item) => item.id === providerId) : undefined;
   if (mode === "supplier_pickup" && !provider) throw new Error("Proveedor no encontrado.");
-  const destinationLocation = config.locations.find((item) => item.entityType === (mode === "supplier_pickup" ? "provider" : "client")
-    && item.entityId === (mode === "supplier_pickup" ? providerId : shipmentOrder?.clientId));
+  // Un pedido a otra planta del cliente va a la dirección de esa planta, no a la ubicación principal del cliente.
+  const destinationLocation = mode !== "supplier_pickup" && shipmentOrder?.clientSiteId !== undefined ? undefined
+    : config.locations.find((item) => item.entityType === (mode === "supplier_pickup" ? "provider" : "client")
+      && item.entityId === (mode === "supplier_pickup" ? providerId : shipmentOrder?.clientId));
   const previousRun = config.runs.find((item) => String(item.id) === String(payload.id));
   if (payload.id !== undefined && !previousRun) throw new Error("Salida no encontrada.");
   const plannedStartAt = str(payload.plannedStartAt);
@@ -280,23 +282,29 @@ export async function saveLogisticsRun(payload: Row) {
     destination_address: run.destinationAddress ?? null, destination_latitude: run.destinationLatitude ?? null,
     destination_longitude: run.destinationLongitude ?? null, destination_precision: run.destinationPrecision ?? "unknown",
     status: run.status, note: run.note ?? null, responsible: run.responsible };
+  // La ruta calculada se conserva si no cambió nada que la afecte (por ejemplo, al confirmar el transporte real).
+  const routeInputsChanged = !previousRun || previousRun.mode !== run.mode || previousRun.vehicleId !== run.vehicleId
+    || previousRun.plannedStartAt !== run.plannedStartAt || previousRun.destinationAddress !== run.destinationAddress
+    || previousRun.destinationLatitude !== run.destinationLatitude || previousRun.destinationLongitude !== run.destinationLongitude;
+  const clearedRoute = { routeDistanceM: undefined, routeDurationS: undefined,
+    routeGeometry: undefined, routeCheckedAt: undefined, routeStatus: undefined, routeReason: undefined };
   let saved: LogisticsRun;
   if (memory) {
-    saved = { ...previousRun, ...run, routeDistanceM: undefined, routeDurationS: undefined,
-      routeGeometry: undefined, routeCheckedAt: undefined, routeStatus: undefined, routeReason: undefined };
+    saved = { ...previousRun, ...run, ...(routeInputsChanged ? clearedRoute : {}) };
     updateById(memoryRuns, String(run.id), saved, (item) => String(item.id)); }
   else if (payload.id !== undefined) {
     const rows = await supabaseServerRequest<Row[]>(`/rest/v1/logistics_runs?id=eq.${encodeURIComponent(String(payload.id))}&select=*`,
-      { method: "PATCH", prefer: "return=representation", body: JSON.stringify({ ...row,
+      { method: "PATCH", prefer: "return=representation", body: JSON.stringify(routeInputsChanged ? { ...row,
         route_distance_m: null, route_duration_s: null, route_geometry: null,
-        route_checked_at: null, route_status: null, route_reason: null }) });
+        route_checked_at: null, route_status: null, route_reason: null } : row) });
     if (!rows.length) throw new Error("Salida no encontrada."); saved = runFromRow(rows[0]);
   } else {
     const rows = await supabaseServerRequest<Row[]>("/rest/v1/logistics_runs?select=*", { method: "POST", prefer: "return=representation", body: JSON.stringify(row) });
     saved = runFromRow(rows[0]);
   }
   // El regreso no se carga a mano: se calcula con la ruta de ida y vuelta apenas hay salida, vehículo y destino.
-  if (saved.mode !== "customer_pickup" && saved.status === "planned" && saved.vehicleId && saved.plannedStartAt
+  // También se calcula para salidas ya realizadas sin recorrido, así se pueden ver en el mapa.
+  if (saved.mode !== "customer_pickup" && saved.status !== "cancelled" && (routeInputsChanged || !saved.routeGeometry)
     && saved.destinationAddress && process.env.OPENROUTESERVICE_API_KEY) {
     try { await evaluateLogisticsRoute(saved.id); } catch { /* el cálculo se puede reintentar desde Mapa */ }
   }
@@ -323,7 +331,7 @@ export async function auditLoadedShipment(shipmentId: number | string) {
 }
 
 async function geocode(address: string, key: string): Promise<[number, number] | undefined> {
-  const url = new URL("https://api.openrouteservice.org/geocode/search");
+  const url = new URL("https://api.heigit.org/pelias/v1/search");
   url.searchParams.set("api_key", key); url.searchParams.set("text", address); url.searchParams.set("size", "1");
   const response = await fetch(url, { signal: AbortSignal.timeout(12000) });
   if (!response.ok) return undefined;
@@ -364,7 +372,7 @@ export async function evaluateLogisticsRoute(id: number | string) {
         const restrictions = Object.fromEntries([
           ["length", combinedLength], ["width", combinedWidth], ["height", vehicle?.heightM], ["weight", vehicle?.weightT],
         ].filter((pair): pair is [string, number] => typeof pair[1] === "number"));
-        const response = await fetch("https://api.openrouteservice.org/v2/directions/driving-hgv/geojson", {
+        const response = await fetch("https://api.heigit.org/openrouteservice/v2/directions/driving-hgv/geojson", {
           method: "POST", headers: { Authorization: key, "Content-Type": "application/json" },
           body: JSON.stringify({ coordinates: [origin, destination, origin],
             options: { vehicle_type: "hgv", ...(Object.keys(restrictions).length ? { profile_params: { restrictions } } : {}) } }),

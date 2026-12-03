@@ -110,10 +110,11 @@ export function calculateLineAvailability(
       .flatMap((shipment) => shipment.lines).filter((entry) => entry.orderLineId === line.id)
       .reduce((sum, entry) => sum + entry.deliveredQuantity, 0), 0);
     const own = movements.filter((movement) => movement.orderLineId === line.id);
+    // Lo tomado de stock al crear el pedido cuenta como producido para esta línea.
     const producedReady = own.filter((movement) => movement.movementType === "production_receipt" && movement.stockState === "ready")
-      .reduce((sum, movement) => sum + movement.quantity, 0);
+      .reduce((sum, movement) => sum + movement.quantity, 0) + Math.max(line.stockReadyQuantity ?? 0, 0);
     const producedPending = own.filter((movement) => movement.movementType === "production_receipt" && movement.stockState === "pending_treatment")
-      .reduce((sum, movement) => sum + movement.quantity, 0);
+      .reduce((sum, movement) => sum + movement.quantity, 0) + Math.max(line.stockPendingQuantity ?? 0, 0);
     const dispatched = -own.filter((movement) => movement.movementType === "dispatch")
       .reduce((sum, movement) => sum + movement.quantity, 0);
     const treated = batches.filter((batch) => batch.orderLineId === line.id)
@@ -156,8 +157,8 @@ export function calculateLineAvailability(
 
 export function tripWarnings(run: LogisticsRun, runs: LogisticsRun[], settings: LogisticsSettings): string[] {
   const warnings: string[] = [];
-  if (!run.plannedStartAt || !run.plannedEndAt)
-    warnings.push("Faltan horarios para evaluar la vuelta.");
+  // El regreso se calcula con la ruta; solo se avisa si falta la hora de salida, que es lo único que se carga a mano.
+  if (!run.plannedStartAt && run.mode !== "customer_pickup") warnings.push("Falta la hora de salida.");
   if (!run.destinationAddress) warnings.push("Falta dirección de destino.");
   // Horario de la jornada (hora de Montevideo): fuera de ese rango solo se advierte.
   const atShift = (time?: string) => run.plannedDate && time ? Date.parse(`${run.plannedDate}T${time.slice(0, 5)}:00-03:00`) : Number.NaN;

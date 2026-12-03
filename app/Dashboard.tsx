@@ -53,12 +53,13 @@ import {
 } from "./data";
 import type { CapacityOperation, ProductionSource, TransportSource } from "./data";
 import type { CapacitySnapshot } from "./capacity";
+import type { StockSummaryRow } from "./stock";
 import type { ProductionAssignmentSummary } from "./production-capacity";
 import type { RecordedProductionResult } from "./components/ProductionResultModal";
 import { capacityOperationLabels } from "./capacity";
 import CapacityView, { DayLogisticsAdjustmentModal, GeneralTransport } from "./CapacityView";
 import type { ClientSummary } from "./components/ClientMasterView";
-import type { ClientProductOption } from "./master-data";
+import type { ClientProductOption, ClientSite } from "./master-data";
 import { uruguayDepartments } from "./uruguay-departments";
 
 const UsersView = lazy(() => import("./components/UsersView"));
@@ -950,20 +951,22 @@ function OrderTrackingPanel({ products, levels, logisticsClasses, order, refresh
           </tr></thead>
           <tbody>{order.lines.map((line) => {
             const allocations = line.productionAllocations ?? [];
-            const produced = allocations.reduce((sum, allocation) => sum + (allocation.status === "completed" ? Math.max(allocation.actualQuantity ?? 0, 0) : 0), 0);
-            const assignedToClient = allocations.reduce((sum, allocation) => sum + (allocation.status === "completed" && allocation.resultDestination !== "stock" ? Math.max(allocation.actualQuantity ?? 0, 0) : 0), 0);
+            const stockReady = Math.max(line.stockReadyQuantity ?? 0, 0);
+            const fromStock = stockReady + Math.max(line.stockPendingQuantity ?? 0, 0);
+            const produced = allocations.reduce((sum, allocation) => sum + (allocation.status === "completed" ? Math.max(allocation.actualQuantity ?? 0, 0) : 0), 0) + fromStock;
+            const assignedToClient = allocations.reduce((sum, allocation) => sum + (allocation.status === "completed" && allocation.resultDestination !== "stock" ? Math.max(allocation.actualQuantity ?? 0, 0) : 0), 0) + fromStock;
             const delivered = (order.shipments ?? []).flatMap((shipment) => shipment.lines).filter((entry) => entry.orderLineId === line.id).reduce((sum, entry) => sum + entry.deliveredQuantity, 0);
             const pending = Math.max(line.quantity - Math.max(produced, delivered), 0);
             const requiresHT = productHeatTreatmentLabel(line.product) === "Con HT" || Boolean(line.requiresTreatment);
             const ready = Math.min(
               Math.max(line.quantity - delivered, 0),
               requiresHT
-                ? Math.max((line.treatedQuantity ?? 0) - delivered, 0)
+                ? Math.max((line.treatedQuantity ?? 0) + stockReady - delivered, 0)
                 : Math.max(assignedToClient - delivered, line.readyReservedQuantity ?? 0, 0),
             );
             const dates = [...new Set(allocations.filter((allocation) => allocation.status !== "cancelled").map((allocation) => allocation.plannedDate))].sort();
             return <tr key={line.id}>
-              <th scope="row">{line.product}</th>
+              <th scope="row">{line.product}{fromStock > 0 && <small className="order-line-stock-note">{number.format(fromStock)} desde stock</small>}</th>
               <td className="numeric-cell">{number.format(line.quantity)}</td>
               <td className="numeric-cell">{number.format(produced)}</td>
               <td className="numeric-cell">{number.format(pending)}</td>
@@ -1203,14 +1206,37 @@ function AddOrderModal({ clientOptions, products, initialDeliveryDate, onClose, 
   const [clientId, setClientId] = useState("");
   const [clientProducts, setClientProducts] = useState<ClientProductOption[]>([]);
   const [loadingProducts, setLoadingProducts] = useState(false);
-  const [quantities, setQuantities] = useState<Record<string, number>>({});
+  const [production, setProduction] = useState<Record<string, number>>({});
+  const [fromStock, setFromStock] = useState<Record<string, number>>({});
+  const [stockRows, setStockRows] = useState<StockSummaryRow[]>([]);
+  const [sites, setSites] = useState<ClientSite[]>([]);
+  const [siteId, setSiteId] = useState("");
   const [deliveryDate, setDeliveryDate] = useState(initialDeliveryDate ?? "");
   const [dirty, setDirty] = useState(false);
   const clientInputRef = useRef<HTMLSelectElement>(null);
   const today = dateKey(new Date());
 
-  const selectedLines = clientProducts.filter((product) => (quantities[String(product.id)] ?? 0) > 0);
-  const quantity = selectedLines.reduce((sum, product) => sum + (quantities[String(product.id)] ?? 0), 0);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    fetch("/api/stock/summary", { signal: controller.signal })
+      .then(async (response) => response.ok ? ((await response.json()) as { stock?: StockSummaryRow[] }).stock ?? [] : [])
+      .then(setStockRows).catch(() => undefined);
+    return () => controller.abort();
+  }, []);
+  const stockFor = (productId?: string) => {
+    const row = stockRows.find((item) => item.product.id === productId);
+    if (!row) return { withoutHT: 0, withHT: 0, available: 0, treated: false };
+    const treated = row.product.requiresTreatment !== false;
+    const pendingFree = Math.max(row.pending - Math.max(row.reserved - Math.max(row.ready - row.available, 0), 0), 0);
+    return treated ? { withoutHT: pendingFree, withHT: row.available, available: pendingFree + row.available, treated }
+      : { withoutHT: row.available, withHT: 0, available: row.available, treated };
+  };
+  // Total pedido = lo que sale de stock (nunca más que el disponible) + lo que se produce.
+  const stockTaken = (product: ClientProductOption) => Math.min(fromStock[String(product.id)] ?? 0, stockFor(product.productId).available);
+  const lineTotal = (product: ClientProductOption) => stockTaken(product) + (production[String(product.id)] ?? 0);
+  const selectedLines = clientProducts.filter((product) => lineTotal(product) > 0);
+  const quantity = selectedLines.reduce((sum, product) => sum + lineTotal(product), 0);
   const needsTreatment = selectedLines.some((item) => item.treatmentRequired || products.find((product) => product.id === item.productId)?.requiresTreatment);
 
   useEffect(() => {
@@ -1224,6 +1250,15 @@ function AddOrderModal({ clientOptions, products, initialDeliveryDate, onClose, 
     return () => controller.abort();
   }, [clientId]);
 
+  useEffect(() => {
+    if (!clientId) return;
+    const controller = new AbortController();
+    fetch(`/api/clients/${encodeURIComponent(clientId)}/sites`, { signal: controller.signal })
+      .then(async (response) => response.ok ? ((await response.json()) as { sites?: ClientSite[] }).sites ?? [] : [])
+      .then((items) => setSites(items.filter((site) => site.active !== false))).catch(() => undefined);
+    return () => controller.abort();
+  }, [clientId]);
+
   const submit = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     if (!selectedLines.length) { setError("Indicá la cantidad de al menos un producto."); return; }
@@ -1234,12 +1269,13 @@ function AddOrderModal({ clientOptions, products, initialDeliveryDate, onClose, 
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({
-        lines: selectedLines.map((product) => ({ clientProductId: product.id, quantity: quantities[String(product.id)] })),
+        lines: selectedLines.map((product) => ({ clientProductId: product.id, quantity: lineTotal(product), fromStock: stockTaken(product) || undefined })),
         orderDate: form.get("orderDate"),
         plannedDate: deliveryDate,
         deliveryDateNote: form.get("deliveryDateNote"),
         requiredOperations: needsTreatment ? ["assembly", "treatment"] : ["assembly"],
         notes: form.get("notes"),
+        clientSiteId: siteId || undefined,
       }),
     });
     const payload = (await response.json()) as { order?: OperationOrder; error?: string };
@@ -1253,27 +1289,38 @@ function AddOrderModal({ clientOptions, products, initialDeliveryDate, onClose, 
   };
 
   const selectedClient = clientOptions.find((client) => client.id === clientId);
+  const selectedSite = sites.find((site) => String(site.id) === siteId);
   return (
     <ModalShell title="Agregar pedido" description="Producción y transporte se definen después, en sus pestañas." className="add-order-modal order-sheet" onClose={onClose} initialFocusRef={clientInputRef} dirty={dirty && !saving}>
       <form onSubmit={submit} onChange={() => setDirty(true)}>
         <fieldset className="sheet-group"><legend>Cliente</legend>
-          <label>Cliente<select ref={clientInputRef} required value={clientId} onChange={(event) => { setClientId(event.target.value); setClientProducts([]); setQuantities({}); setLoadingProducts(true); setError(""); }}><option value="" disabled>Seleccionar cliente</option>{clientOptions.map((client) => <option key={client.id} value={client.id}>{client.name}</option>)}</select></label>
+          <label>Cliente<select ref={clientInputRef} required value={clientId} onChange={(event) => { setClientId(event.target.value); setClientProducts([]); setProduction({}); setFromStock({}); setSites([]); setSiteId(""); setLoadingProducts(true); setError(""); }}><option value="" disabled>Seleccionar cliente</option>{clientOptions.map((client) => <option key={client.id} value={client.id}>{client.name}</option>)}</select></label>
           <label>Fecha del pedido<input name="orderDate" type="date" required defaultValue={today} /></label>
         </fieldset>
         <fieldset className="sheet-group field-wide order-products"><legend>Productos habilitados {clientId && !loadingProducts ? <small>{clientProducts.length} {clientProducts.length === 1 ? "producto" : "productos"}</small> : null}</legend>
           {!clientId && <p className="sheet-placeholder">Elegí un cliente para ver todos sus productos habilitados.</p>}
           {clientId && loadingProducts && <LoadingState label="Cargando productos" rows={2} />}
           {clientId && !loadingProducts && clientProducts.length === 0 && <p className="sheet-placeholder">Este cliente no tiene productos habilitados. <a href={`/clientes/${encodeURIComponent(clientId)}`}>Agregar productos al cliente</a></p>}
-          {clientProducts.map((product) => { const id = String(product.id); const value = quantities[id] ?? 0; return <label key={id} className={`order-product-row ${value > 0 ? "selected" : ""}`}>
-            <span><strong>{product.label}</strong><small>Código {product.code || "—"}{product.treatmentRequired && !productHeatTreatmentLabel(product.label) ? " / Con HT" : ""}</small></span>
-            <input type="number" min="0" step="1" inputMode="numeric" aria-label={`Cantidad de ${product.label}`} value={value || ""} placeholder="0" onChange={(event) => setQuantities((current) => ({ ...current, [id]: Math.max(Number(event.target.value) || 0, 0) }))} />
-          </label>; })}
+          {clientProducts.map((product) => {
+            const id = String(product.id); const stock = stockFor(product.productId);
+            const taken = stockTaken(product); const made = production[id] ?? 0; const value = taken + made;
+            const toHT = stock.treated ? Math.max(taken - stock.withHT, 0) : 0;
+            const destination = !taken ? "" : stock.treated && toHT > 0 ? toHT === taken ? "Lo de stock va al secadero" : `De stock: ${number.format(taken - toHT)} a logística y ${number.format(toHT)} al secadero` : "Lo de stock va directo a logística";
+            return <div key={id} className={`order-product-row ${value > 0 ? "selected" : ""}`}>
+              <span><strong>{product.label}</strong><small>Código {product.code || "—"}{product.treatmentRequired && !productHeatTreatmentLabel(product.label) ? " / Con HT" : ""}</small>
+                <small className="order-product-stock">Stock disponible: <b>{number.format(stock.available)}</b></small></span>
+              <label className="order-product-qty">Desde stock<input type="number" min="0" max={stock.available} step="1" inputMode="numeric" aria-label={`Unidades de ${product.label} que salen de stock, hasta ${number.format(stock.available)}`} value={taken || ""} placeholder="0" disabled={stock.available <= 0} onChange={(event) => setFromStock((current) => ({ ...current, [id]: Math.min(Math.max(Math.floor(Number(event.target.value) || 0), 0), stock.available) }))} /></label>
+              <label className="order-product-qty">Producción<input type="number" min="0" step="1" inputMode="numeric" aria-label={`Unidades de ${product.label} a producir`} value={made || ""} placeholder="0" onChange={(event) => setProduction((current) => ({ ...current, [id]: Math.max(Math.floor(Number(event.target.value) || 0), 0) }))} /></label>
+              <label className="order-product-qty order-product-total">Total pedido<output aria-label={`Total pedido de ${product.label}`}>{number.format(value)}</output></label>
+              {taken > 0 && <small className="order-product-destination">{destination}.{taken === stock.available ? " Es todo el stock disponible." : ""}</small>}
+            </div>; })}
           {clientProducts.length > 0 && <output className="order-lines-total">Total del pedido: <strong>{number.format(quantity)} palets</strong></output>}
         </fieldset>
         <fieldset className="sheet-group"><legend>Entrega</legend>
           <label>Fecha de entrega<input type="date" value={deliveryDate} onChange={(event) => setDeliveryDate(event.target.value)} required /></label>
           <label>Comentario de la fecha<input name="deliveryDateNote" placeholder="Ej. antes de las 10 h, coordinar con portería" /></label>
-          <label className="field-wide">Dirección de entrega<output className="readonly-value">{selectedClient?.address || clientProducts[0]?.clientAddress || "—"}</output></label>
+          {sites.length > 0 && <label>Planta de entrega<select value={siteId} onChange={(event) => setSiteId(event.target.value)}><option value="">Principal</option>{sites.map((site) => <option key={site.id} value={String(site.id)}>{site.name}</option>)}</select></label>}
+          <label className="field-wide">Dirección de entrega<output className="readonly-value">{selectedSite ? [selectedSite.address, selectedSite.department].filter(Boolean).join(", ") : selectedClient?.address || clientProducts[0]?.clientAddress || "—"}</output></label>
         </fieldset>
         <label className="field-wide">Observaciones<textarea name="notes" rows={2} /></label>
         <FieldError id="add-order-error">{error}</FieldError>
@@ -1289,13 +1336,13 @@ function AddOrderModal({ clientOptions, products, initialDeliveryDate, onClose, 
 export type ProductionWorkspaceView = "planning" | "weekly" | "resources" | "rules";
 export type LogisticsWorkspaceView = "transport" | "trips" | "map" | "limits";
 export type SecaderoWorkspaceView = "plan" | "registry" | "rules";
-export type StockWorkspaceView = "inventory" | "pamer" | "movements";
+export type StockWorkspaceView = "inventory" | "pamer" | "clients" | "movements";
 
 function activeHrefFor(section: DashboardSection, production: ProductionWorkspaceView, logistics: LogisticsWorkspaceView, secadero: SecaderoWorkspaceView, stock: StockWorkspaceView = "inventory") {
   if (section === "produccion") return production === "planning" ? "/produccion" : production === "weekly" ? "/produccion-real" : production === "rules" ? "/reglas-produccion" : "/recursos";
   if (section === "logistica") return logistics === "trips" ? "/viajes" : logistics === "map" ? "/mapa-logistica" : logistics === "limits" ? "/limites-logistica" : "/logistica";
   if (section === "secadero") return secadero === "registry" ? "/registro-ht" : secadero === "rules" ? "/reglas-secadero" : "/secadero";
-  if (section === "stock") return stock === "pamer" ? "/stock-pamer" : stock === "movements" ? "/movimientos" : "/stock";
+  if (section === "stock") return stock === "pamer" ? "/stock-pamer" : stock === "clients" ? "/stock-clientes" : stock === "movements" ? "/movimientos" : "/stock";
   if (section === "plan") return "/pedidos";
   return sectionPaths[section];
 }
@@ -1845,7 +1892,7 @@ export default function Dashboard({ initialData, initialSection = "inicio", init
         : section === "logistica" ? <LogisticsWorkspace view={initialLogisticsView} onOpenOrder={openOrder} onChanged={refreshOrder} />
         : section === "produccion" ? initialProductionView === "planning" ? <ProductionPlanningView orders={activeOrders} products={productRows} levels={levels} refreshKey={planningRevision} onPlan={openProductionPlan} onPlanPending={openPendingProductionPlan} onOpenOrder={openOrder} onOrderChanged={refreshOrder} /> : <CapacityView key={planningRevision} providers={providerRows} products={productRows} clients={registeredClients} selectedClientId={initialRulesClientId} focusProductIds={initialRulesProductIds} validFrom={initialRulesDate} view={initialProductionView === "weekly" ? "production" : initialProductionView} initialDate={initialProductionDate} onResultSaved={applyProductionResult} onPlan={(orderId) => { const order = orderRows.find((item) => item.id === orderId); if (order) openProductionPlan(order); }} />
         : section === "secadero" ? initialSecaderoView === "registry" ? <TreatmentView orders={orderRows} products={productRows} productsRequiringTreatment={productsRequiringTreatment} initialDate={initialProductionDate} onOrderChanged={refreshOrder} /> : initialSecaderoView === "rules" ? <DryingRulesView /> : <SecaderoPlanView orders={activeOrders} products={productRows} productsRequiringTreatment={productsRequiringTreatment} onPlan={(order) => { setDryingPendingOnly(false); setDryingOrder(order); }} onPlanPending={(order) => { setDryingPendingOnly(true); setDryingOrder(order); }} onSaved={(order) => onPhaseSaved(order, "Secado reprogramado.")} onOpenRegistry={() => setHtEntryOpen(true)} />
-        : section === "stock" ? initialStockView === "movements" ? <StockWorkspace initialProductId={initialStockProductId} /> : <StockView scope={initialStockView === "pamer" ? "pamer" : "general"} focusProductId={initialStockProductId} />
+        : section === "stock" ? initialStockView === "movements" ? <StockWorkspace initialProductId={initialStockProductId} /> : <StockView scope={initialStockView === "pamer" ? "pamer" : initialStockView === "clients" ? "clients" : "general"} focusProductId={initialStockProductId} />
         : section === "productos" ? <ProductsView products={productRows} levels={levels} logisticsClasses={logisticsClasses} sizeError={sizeError} onEdit={setEditingProduct} onDelete={(product) => requestDelete({ kind: "products", id: product.id, label: productDisplayName(product) })} onAdd={() => setShowAddProduct(true)} />
         : section === "logs" ? <LogsView />
         : section === "usuarios" ? <UsersView />

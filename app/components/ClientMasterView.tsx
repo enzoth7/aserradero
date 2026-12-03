@@ -1,10 +1,10 @@
 "use client";
 
-import { ChevronDown, FileText, Image as ImageIcon, Package, Plus, Save, Search, Trash2, Upload, Users, X } from "lucide-react";
+import { ChevronDown, FileText, Image as ImageIcon, Package, Pencil, Plus, Save, Search, Trash2, Upload, Users, X } from "lucide-react";
 import { useEffect, useMemo, useRef, useState, type Dispatch, type FormEvent, type SetStateAction } from "react";
 import type { ProductLevel } from "../classification";
 import type { Product } from "../data";
-import { productLabel, type ClientDetail, type ClientProduct } from "../master-data";
+import { productLabel, type ClientDetail, type ClientProduct, type ClientSite } from "../master-data";
 import { uruguayDepartments } from "../uruguay-departments";
 import { AsyncButton, ConfirmDialog, EmptyState, FieldError, LoadingState, ModalShell, RowDeleteButton } from "./ui";
 import ColumnFilter from "./ColumnFilter";
@@ -183,6 +183,52 @@ function AddClientProductDialog({ products, levels, assignedProductIds, clientId
   </ModalShell>;
 }
 
+/** Un cliente puede tener varias plantas: la dirección de la ficha es la principal y acá se agregan las demás. */
+function ClientSitesSection({ clientId, mainAddress, sites, onChange }: { clientId: string; mainAddress?: string; sites: ClientSite[]; onChange: (sites: ClientSite[]) => void }) {
+  const [editing, setEditing] = useState<string | null>(null);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState("");
+  const save = async (event: FormEvent<HTMLFormElement>, site?: ClientSite) => {
+    event.preventDefault(); setSaving(true); setError("");
+    const form = new FormData(event.currentTarget);
+    const body = JSON.stringify({ name: form.get("name"), address: form.get("address"), department: form.get("department") });
+    try {
+      const response = await fetch(site ? `/api/client-sites/${encodeURIComponent(String(site.id))}` : `/api/clients/${encodeURIComponent(clientId)}/sites`, { method: site ? "PATCH" : "POST", headers: { "content-type": "application/json" }, body });
+      const payload = await payloadOf<{ site?: ClientSite }>(response);
+      if (!response.ok || !payload.site) throw new Error(payload.error ?? "No se pudo guardar la planta.");
+      onChange(site ? sites.map((item) => String(item.id) === String(site.id) ? payload.site! : item) : [...sites, payload.site]);
+      setEditing(null);
+    } catch (caught) { setError(caught instanceof Error ? caught.message : "No se pudo guardar la planta."); }
+    finally { setSaving(false); }
+  };
+  const remove = async (site: ClientSite) => {
+    if (!window.confirm(`¿Quitar la planta ${site.name}? Los pedidos anteriores conservan su dirección.`)) return;
+    setError("");
+    const response = await fetch(`/api/client-sites/${encodeURIComponent(String(site.id))}`, { method: "DELETE" });
+    const payload = await payloadOf<{ ok?: boolean }>(response);
+    if (!response.ok) { setError(payload.error ?? "No se pudo quitar la planta."); return; }
+    onChange(sites.filter((item) => String(item.id) !== String(site.id)));
+  };
+  const siteForm = (site?: ClientSite) => <form className="client-site-form" onSubmit={(event) => void save(event, site)}>
+    <label>Nombre<input name="name" defaultValue={site?.name} placeholder="Ej. Planta Florida" required /></label>
+    <label>Dirección<input name="address" defaultValue={site?.address} required /></label>
+    <label>Departamento<select name="department" defaultValue={site?.department ?? ""}><option value="">Seleccionar departamento</option>{uruguayDepartments.map((department) => <option key={department} value={department}>{department}</option>)}</select></label>
+    <div className="client-site-actions"><button type="button" className="secondary-button" onClick={() => { setEditing(null); setError(""); }}>Cancelar</button><AsyncButton type="submit" className="primary-button" loading={saving}><Save size={15} />Guardar planta</AsyncButton></div>
+  </form>;
+  return <section className="client-panel-section" aria-labelledby={`client-sites-${clientId}`}>
+    <div className="client-panel-section-heading"><h3 id={`client-sites-${clientId}`}>Plantas</h3>{editing !== "new" && <button type="button" className="secondary-button" onClick={() => setEditing("new")}><Plus size={16} />Agregar planta</button>}</div>
+    <ul className="client-site-list">
+      <li><div><strong>Principal</strong><span>{mainAddress || "Sin dirección"}</span></div></li>
+      {sites.map((site) => <li key={site.id}>{editing === String(site.id) ? siteForm(site) : <>
+        <div><strong>{site.name}</strong><span>{[site.address, site.department].filter(Boolean).join(", ")}</span></div>
+        <div className="client-site-row-actions"><button type="button" className="od-icon-button" aria-label={`Editar la planta ${site.name}`} title="Editar" onClick={() => setEditing(String(site.id))}><Pencil size={16} aria-hidden="true" /></button><button type="button" className="od-icon-button" aria-label={`Quitar la planta ${site.name}`} title="Quitar" onClick={() => void remove(site)}><Trash2 size={16} aria-hidden="true" /></button></div>
+      </>}</li>)}
+      {editing === "new" && <li>{siteForm()}</li>}
+    </ul>
+    <FieldError id={`client-sites-${clientId}-error`}>{error}</FieldError>
+  </section>;
+}
+
 function ClientPanel({ clientId, products, levels, onProductCreated, onClientDeleted, onClientUpdated }: { clientId: string; products: Product[]; levels: ProductLevel[]; onProductCreated?: (product: Product) => void; onClientDeleted?: (id: string) => void; onClientUpdated?: (client: ClientDetail["client"]) => void }) {
   const navigate = useNavigate();
   const [detail, setDetail] = useState<ClientDetail | null>(null);
@@ -259,6 +305,7 @@ function ClientPanel({ clientId, products, levels, onProductCreated, onClientDel
         </div>
       </form>
     </section>
+    <ClientSitesSection clientId={clientId} mainAddress={detail.client.address} sites={detail.sites ?? []} onChange={(sites) => setDetail((current) => current ? { ...current, sites } : current)} />
     <section className="client-panel-section" aria-labelledby="client-products-title"><div className="client-panel-section-heading"><h3 id="client-products-title">Productos</h3><button type="button" className="primary-button" onClick={() => setShowAddProduct(true)}><Plus size={16} />Agregar productos</button></div><div className="client-product-list">{visibleProducts.length ? visibleProducts.map((item) => <ProductCard key={item.id} item={item} onChanged={(next) => setDetail((current) => current ? { ...current, products: current.products.map((entry) => String(entry.id) === String(next.id) ? next : entry) } : current)} />) : <EmptyState icon={Package} title="Este cliente todavía no tiene productos" description="Agregá un producto para que luego aparezca en el alta de pedidos." />}</div></section>
     {showAddProduct && <AddClientProductDialog products={products} levels={levels} clientId={clientId} assignedProductIds={new Set(detail.products.filter((item) => item.active).map((item) => item.productId))} onClose={() => setShowAddProduct(false)} onAdded={(items, created) => { setDetail((current) => current ? { ...current, products: items } : current); if (created) onProductCreated?.(created); setShowAddProduct(false); }} />}
     {confirmDelete && (

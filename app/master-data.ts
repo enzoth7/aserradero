@@ -34,9 +34,20 @@ export type ClientMaster = Client & {
   updatedAt: string;
 };
 
+/** Planta adicional de un cliente. La dirección de la ficha es la planta principal. */
+export type ClientSite = {
+  id: number | string;
+  clientId: string;
+  name: string;
+  address: string;
+  department?: string;
+  active: boolean;
+};
+
 export type ClientDetail = {
   client: ClientMaster;
   products: ClientProduct[];
+  sites?: ClientSite[];
 };
 
 export type ClientProductOption = {

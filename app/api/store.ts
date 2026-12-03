@@ -26,6 +26,8 @@ import {
   type RescheduleReason,
   type Shipment,
   type ShipmentStatus,
+  type StockProductionAllocation,
+  lineFromStock,
 } from "../data";
 import { palletProductionDefaults, PALLET_RULE_START_DATE } from "../production-rule-defaults";
 import {
@@ -36,11 +38,12 @@ import {
   type InternalProductionDefault,
   type TransportCapacityDefault,
 } from "../capacity";
-import type {
-  ProductionCapacityRule,
-  ProductionProduct,
-  ProductionResource,
-  ProductionResourceType,
+import {
+  STOCK_PRODUCTION_ORDER_ID,
+  type ProductionCapacityRule,
+  type ProductionProduct,
+  type ProductionResource,
+  type ProductionResourceType,
 } from "../production-capacity";
 import { MEASURE_LEVEL, TREATMENT_LEVEL, applyLevelRules, kindNames, levelAppliesToKind, buildProductName, canonicalProductName, cleanAttributes, cleanOptions, defaultProductLevels, levelSlug, levelValue, productHeatTreatmentLabel, productKey, requiresHeatTreatment, type ProductAttributes, type ProductLevel } from "../classification";
 import { createPrivateAssetUrl, deletePrivateAsset, supabaseRequest, supabaseServerRequest, uploadPrivateAsset } from "../lib/supabase";
@@ -50,6 +53,7 @@ import {
   maximumAssetBytes,
   productLabel,
   type ClientDetail,
+  type ClientSite,
   type ClientMaster,
   type ClientProduct,
   type ClientProductAsset,
@@ -78,12 +82,15 @@ import {
 } from "../stock";
 
 export type CreateOrderInput = {
-  lines: Array<{ clientProductId: number | string; quantity: number }>;
+  /** fromStock: unidades de la línea que salen del stock existente en lugar de producirse. */
+  lines: Array<{ clientProductId: number | string; quantity: number; fromStock?: number }>;
   orderDate: string;
   plannedDate: string;
   deliveryDateNote?: string;
   notes?: string;
   requiredOperations: CapacityOperation[];
+  /** Planta de entrega cuando el cliente tiene más de una. */
+  clientSiteId?: number | string;
 };
 
 export type ProductionPlanInput = Array<{ orderLineId: string; resourceId: string; plannedDate: string; plannedQuantity: number }>;
@@ -121,7 +128,7 @@ export type UpdateProductInput = {
 export type CreateProductInput = Omit<UpdateProductInput, "clientId"> & { clientIds?: string[] };
 export type CreateClientInput = { name: string; address?: string; department?: string };
 
-type DbLine = { id: string; product: string; product_id: string | null; client_product_id: number | null; quantity: number; requested_quantity?: number; preparation: string | null; position: number };
+type DbLine = { id: string; product: string; product_id: string | null; client_product_id: number | null; quantity: number; requested_quantity?: number; preparation: string | null; position: number; stock_ready_quantity?: number | null; stock_pending_quantity?: number | null };
 type DbOrder = {
   id: string;
   reference: string;
@@ -143,6 +150,7 @@ type DbOrder = {
   action: string;
   remittance: string | null;
   delivery_address: string | null;
+  client_site_id?: number | null;
   notes: string | null;
   delivery_status: OperationOrder["deliveryStatus"] | null;
   dispatched_at: string | null;
@@ -203,6 +211,7 @@ const memoryProductionResources: ProductionResource[] = [
   { id: "lito", name: "Lito", resourceType: "internal_crew", active: true, displayOrder: 90 },
 ];
 const memoryProductionRules: ProductionCapacityRule[] = [];
+const memoryStockAllocations: StockProductionAllocation[] = [];
 let memoryProductionId = 1;
 
 function seedMemoryPalletProductionRules(relation: ClientProduct) {
@@ -293,6 +302,7 @@ function mapOrder(row: DbOrder): OperationOrder {
     action: row.action,
     remittance: row.remittance ?? undefined,
     deliveryAddress: row.delivery_address ?? undefined,
+    clientSiteId: row.client_site_id ?? undefined,
     notes: row.notes ?? undefined,
     deliveryStatus: row.delivery_status ?? undefined,
     dispatchedAt: row.dispatched_at ?? undefined,
@@ -314,7 +324,7 @@ function mapOrder(row: DbOrder): OperationOrder {
     dryingNote: row.drying_note ?? undefined,
     lines: [...(row.order_lines ?? [])]
       .sort((a, b) => a.position - b.position)
-      .map((line) => ({ id: line.id, product: canonicalProductName(line.product), productId: line.product_id ?? undefined, clientProductId: line.client_product_id ?? undefined, quantity: line.requested_quantity ?? line.quantity, preparation: line.preparation ?? undefined, requiresTreatment: requiresTreatmentFromLabel(line.product) })),
+      .map((line) => ({ id: line.id, product: canonicalProductName(line.product), productId: line.product_id ?? undefined, clientProductId: line.client_product_id ?? undefined, quantity: line.requested_quantity ?? line.quantity, preparation: line.preparation ?? undefined, requiresTreatment: requiresTreatmentFromLabel(line.product), stockReadyQuantity: line.stock_ready_quantity || undefined, stockPendingQuantity: line.stock_pending_quantity || undefined })),
   };
 }
 
@@ -768,10 +778,60 @@ async function getClientProduct(id: number | string) {
 export async function getClientDetail(clientId: string): Promise<ClientDetail | null> {
   const client = (await getClients()).find((item) => item.id === clientId);
   if (!client) return null;
-  if (useMemoryStore) return { client: client as ClientMaster, products: memoryClientProducts.filter((item) => item.clientId === clientId).sort((a, b) => a.displayOrder - b.displayOrder) };
+  if (useMemoryStore) return { client: client as ClientMaster, products: memoryClientProducts.filter((item) => item.clientId === clientId).sort((a, b) => a.displayOrder - b.displayOrder), sites: await getClientSites(clientId) };
   const query = new URLSearchParams({ select: masterSelect, client_id: `eq.${clientId}`, order: "display_order.asc,created_at.asc" });
-  const rows = await supabaseRequest<DbClientProductRow[]>(`/rest/v1/client_products?${query}`);
-  return { client: client as ClientMaster, products: rows.map(mapClientProduct) };
+  const [rows, sites] = await Promise.all([supabaseRequest<DbClientProductRow[]>(`/rest/v1/client_products?${query}`), getClientSites(clientId)]);
+  return { client: client as ClientMaster, products: rows.map(mapClientProduct), sites };
+}
+
+const memoryClientSites: ClientSite[] = [];
+type DbClientSite = { id: number; client_id: string; name: string; address: string; department: string | null; active: boolean };
+const mapClientSite = (row: DbClientSite): ClientSite => ({ id: row.id, clientId: row.client_id, name: row.name, address: row.address, department: row.department ?? undefined, active: row.active });
+
+/** Plantas adicionales activas del cliente (la planta principal es la dirección de la ficha). */
+export async function getClientSites(clientId: string): Promise<ClientSite[]> {
+  if (useMemoryStore) return memoryClientSites.filter((site) => site.clientId === clientId && site.active).map((site) => ({ ...site }));
+  // Si la base todavía no tiene la tabla de plantas, el cliente sigue con su dirección principal.
+  const rows = await supabaseServerRequest<DbClientSite[]>(`/rest/v1/client_sites?select=*&client_id=eq.${encodeURIComponent(clientId)}&active=eq.true&order=id.asc`).catch(() => []);
+  return rows.map(mapClientSite);
+}
+
+export async function getClientSite(id: number | string): Promise<ClientSite | null> {
+  if (useMemoryStore) return memoryClientSites.find((site) => String(site.id) === String(id)) ?? null;
+  const rows = await supabaseServerRequest<DbClientSite[]>(`/rest/v1/client_sites?select=*&id=eq.${encodeURIComponent(String(id))}`);
+  return rows[0] ? mapClientSite(rows[0]) : null;
+}
+
+export async function saveClientSite(input: { id?: number | string; clientId: string; name: string; address: string; department?: string }) {
+  const name = input.name.trim(); const address = input.address.trim(); const department = input.department?.trim() || undefined;
+  if (!name || !address) throw new Error("Indicá el nombre y la dirección de la planta.");
+  if (!(await getClients()).some((client) => client.id === input.clientId)) throw new Error("Cliente no encontrado.");
+  if (useMemoryStore) {
+    const existing = input.id !== undefined ? memoryClientSites.find((site) => String(site.id) === String(input.id) && site.clientId === input.clientId) : undefined;
+    if (input.id !== undefined && !existing) throw new Error("Planta no encontrada.");
+    if (existing) { Object.assign(existing, { name, address, department }); return { ...existing }; }
+    const site: ClientSite = { id: `site-${memoryMasterId++}`, clientId: input.clientId, name, address, department, active: true };
+    memoryClientSites.push(site);
+    return { ...site };
+  }
+  const body = JSON.stringify({ client_id: input.clientId, name, address, department: department ?? null, updated_at: new Date().toISOString() });
+  const rows = input.id !== undefined
+    ? await supabaseServerRequest<DbClientSite[]>(`/rest/v1/client_sites?id=eq.${encodeURIComponent(String(input.id))}&client_id=eq.${encodeURIComponent(input.clientId)}&select=*`, { method: "PATCH", prefer: "return=representation", body })
+    : await supabaseServerRequest<DbClientSite[]>("/rest/v1/client_sites?select=*", { method: "POST", prefer: "return=representation", body });
+  if (!rows[0]) throw new Error("Planta no encontrada.");
+  return mapClientSite(rows[0]);
+}
+
+/** Las plantas no se borran: se desactivan para conservar la dirección de pedidos anteriores. */
+export async function deactivateClientSite(id: number | string) {
+  if (useMemoryStore) {
+    const site = memoryClientSites.find((item) => String(item.id) === String(id));
+    if (!site) return false;
+    site.active = false;
+    return true;
+  }
+  const rows = await supabaseServerRequest<Array<{ id: number }>>(`/rest/v1/client_sites?id=eq.${encodeURIComponent(String(id))}&select=id`, { method: "PATCH", prefer: "return=representation", body: JSON.stringify({ active: false, updated_at: new Date().toISOString() }) });
+  return rows.length > 0;
 }
 
 export async function getClientProductOptions(clientId: string, activeOnly = true): Promise<ClientProductOption[]> {
@@ -1177,10 +1237,35 @@ export async function deleteOrder(id: string) {
   memoryOrders.splice(index, 1);
 }
 
+/**
+ * Reparte lo que sale de stock entre lo que ya no necesita HT (va a logística) y lo que todavía lo necesita (va al secadero).
+ * Primero se usa lo disponible sin reservar; si se pide más de lo que hay, solo se advierte y el resto queda según el tipo de producto.
+ */
+async function splitStockForLines(lines: Array<{ productId?: string; quantity: number; fromStock: number }>) {
+  if (!lines.some((line) => line.fromStock > 0)) return lines.map(() => ({ ready: 0, pending: 0 }));
+  const [summary, products] = await Promise.all([getStockSummary(), getProducts()]);
+  const readyLeft = new Map(summary.map((row) => [row.product.id, Math.max(row.available, 0)]));
+  const pendingLeft = new Map(summary.map((row) => [row.product.id, Math.max(row.pending - Math.max(row.reserved - Math.max(row.ready - row.available, 0), 0), 0)]));
+  return lines.map((line) => {
+    if (!line.fromStock || !line.productId) return { ready: 0, pending: 0 };
+    const treated = products.find((product) => product.id === line.productId)?.requiresTreatment === true;
+    const ready = Math.min(line.fromStock, readyLeft.get(line.productId) ?? 0);
+    readyLeft.set(line.productId, (readyLeft.get(line.productId) ?? 0) - ready);
+    if (!treated) return { ready: line.fromStock, pending: 0 };
+    const pending = line.fromStock - ready;
+    pendingLeft.set(line.productId, (pendingLeft.get(line.productId) ?? 0) - pending);
+    return { ready, pending };
+  });
+}
+
 export async function createOrder(input: CreateOrderInput) {
   if (!Array.isArray(input.lines) || input.lines.length === 0 || input.lines.some((line) => !line.clientProductId || !Number.isInteger(line.quantity) || line.quantity <= 0)) {
     throw new Error("Indique al menos un producto con una cantidad mayor a cero.");
   }
+  if (input.lines.some((line) => line.fromStock !== undefined && (!Number.isInteger(line.fromStock) || line.fromStock < 0 || line.fromStock > line.quantity))) {
+    throw new Error("Lo que sale de stock debe ser un número entero entre cero y la cantidad pedida.");
+  }
+  const allFromStock = input.lines.every((line) => (line.fromStock ?? 0) >= line.quantity);
   if (!useMemoryStore) {
     const id = await supabaseServerRequest<string>("/rest/v1/rpc/create_operation_order_v7", {
       method: "POST",
@@ -1193,8 +1278,26 @@ export async function createOrder(input: CreateOrderInput) {
         p_required_operations: canonicalOperations(input.requiredOperations),
       }),
     });
-    const order = await getDatabaseOrder(id);
+    let order = await getDatabaseOrder(id);
     if (!order) throw new Error("El pedido se creó pero no pudo recuperarse.");
+    if (input.clientSiteId !== undefined && input.clientSiteId !== "") {
+      const site = await getClientSite(input.clientSiteId);
+      if (site && site.clientId === order.clientId) {
+        await supabaseServerRequest(`/rest/v1/orders?id=eq.${encodeURIComponent(id)}`, { method: "PATCH", body: JSON.stringify({ client_site_id: Number(site.id), delivery_address: site.address }) });
+        order = await getDatabaseOrder(id) ?? order;
+      }
+    }
+    if (input.lines.some((line) => (line.fromStock ?? 0) > 0)) {
+      const created = order;
+      const split = await splitStockForLines(input.lines.map((line, index) => ({ productId: created.lines[index]?.productId, quantity: line.quantity, fromStock: line.fromStock ?? 0 })));
+      for (const [index, line] of created.lines.entries()) {
+        if (!split[index] || split[index].ready + split[index].pending === 0) continue;
+        await supabaseServerRequest(`/rest/v1/order_lines?id=eq.${encodeURIComponent(line.id)}`, { method: "PATCH",
+          body: JSON.stringify({ stock_ready_quantity: split[index].ready, stock_pending_quantity: split[index].pending }) });
+      }
+      if (allFromStock) await supabaseServerRequest(`/rest/v1/orders?id=eq.${encodeURIComponent(id)}`, { method: "PATCH", body: JSON.stringify({ production_defined: true }) });
+      order = await getDatabaseOrder(id) ?? order;
+    }
     return order;
   }
 
@@ -1239,6 +1342,16 @@ export async function createOrder(input: CreateOrderInput) {
     lines: resolvedLines.map((line) => ({ ...line, id: `${id}-${line.index + 1}`, productionAllocations: [] })),
     source: "Alta desde dashboard",
   };
+  const split = await splitStockForLines(resolvedLines.map((line, index) => ({ productId: line.productId, quantity: line.quantity, fromStock: input.lines[index].fromStock ?? 0 })));
+  order.lines.forEach((line, index) => {
+    if (split[index].ready) line.stockReadyQuantity = split[index].ready;
+    if (split[index].pending) line.stockPendingQuantity = split[index].pending;
+  });
+  if (allFromStock) { order.productionDefined = true; order.supply = "Desde stock"; }
+  if (input.clientSiteId !== undefined && input.clientSiteId !== "") {
+    const site = memoryClientSites.find((item) => String(item.id) === String(input.clientSiteId) && item.clientId === client.id && item.active);
+    if (site) { order.clientSiteId = site.id; order.deliveryAddress = site.address; }
+  }
   order.shipments = [{ id: `shipment-${crypto.randomUUID()}`, orderId: id, plannedDate: input.plannedDate, status: "planned", transportSource: "internal", transportLabel: "Sin definir", createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(), lines: order.lines.map((line) => ({ id: `sl-${crypto.randomUUID()}`, shipmentId: `shipment-${id}`, orderLineId: line.id, product: line.product, plannedQuantity: line.quantity, deliveredQuantity: 0 })), events: [] }];
   order.shipments[0].events.push({ id: `se-${crypto.randomUUID()}`, shipmentId: order.shipments[0].id, eventType: "created", nextStatus: "planned", nextDate: input.plannedDate, responsible: "Sistema", createdAt: new Date().toISOString() });
   memoryOrders.unshift(order);
@@ -1253,7 +1366,7 @@ export async function planOrderProduction(orderId: string, allocations: Producti
     for (const line of currentOrder.lines) {
       const fixed = Math.min(line.quantity, (line.productionAllocations ?? []).reduce((sum, item) => sum + (item.status === "completed" ? item.actualQuantity ?? 0 : item.status === "confirmed" ? item.plannedQuantity : 0), 0));
       const planned = allocations.filter((item) => item.orderLineId === line.id).reduce((sum, item) => sum + item.plannedQuantity, 0);
-      if (fixed + planned > line.quantity) throw new Error(`La producción asignada supera la cantidad de ${line.product}.`);
+      if (fixed + planned > line.quantity - lineFromStock(line)) throw new Error(`La producción asignada supera lo que falta producir de ${line.product}.`);
     }
     await supabaseServerRequest<boolean>("/rest/v1/rpc/plan_order_production_v1", { method: "POST", body: JSON.stringify({ p_order_id: orderId, p_allocations: allocations.map((item) => ({ ...item, status: "draft" })) }) });
     return getDatabaseOrder(orderId);
@@ -1739,7 +1852,7 @@ function productionProducts(products: Product[]): ProductionProduct[] {
 }
 
 export async function getCapacity(from: string, to: string) {
-  if (useMemoryStore) return buildCapacitySnapshot({ from, to, rules: memoryCapacityRules, internalDefaults: memoryInternalDefaults, availablePeople: memoryAvailablePeople, externalDefaults: memoryExternalDefaults, transportDefaults: memoryTransportDefaults, adjustments: memoryCapacityAdjustments, orders: memoryOrders, providers: memoryProviders, productionResources: memoryProductionResources, productionRules: memoryProductionRules, productionProducts: productionProducts(memoryProducts) });
+  if (useMemoryStore) return buildCapacitySnapshot({ from, to, rules: memoryCapacityRules, internalDefaults: memoryInternalDefaults, availablePeople: memoryAvailablePeople, externalDefaults: memoryExternalDefaults, transportDefaults: memoryTransportDefaults, adjustments: memoryCapacityAdjustments, orders: memoryOrders, providers: memoryProviders, productionResources: memoryProductionResources, productionRules: memoryProductionRules, productionProducts: productionProducts(memoryProducts), stockAllocations: await getStockProductionAllocations(from, to) });
   const range = `adjustment_date=gte.${from}&adjustment_date=lte.${to}`;
   const [rules, internal, team, external, transport, adjustments, orders, providers, resources, productionRules, products] = await Promise.all([
     supabaseRequest<DbCapacityRule[]>("/rest/v1/capacity_rules?select=operation,people_count,pallet_capacity&order=operation.asc,people_count.asc"),
@@ -1753,6 +1866,7 @@ export async function getCapacity(from: string, to: string) {
     supabaseRequest<DbProductionRule[]>("/rest/v1/production_capacity_rules?select=*&order=valid_from.desc,id.desc"),
     getProducts(),
   ]);
+  const stockAllocations = await getStockProductionAllocations(from, to, products);
   const productOptions = productionProducts(products);
   const productNames = new Map(productOptions.map((product) => [product.id, product.name]));
   return buildCapacitySnapshot({
@@ -1766,7 +1880,114 @@ export async function getCapacity(from: string, to: string) {
     productionResources: resources.map(mapProductionResource),
     productionRules: productionRules.map((item) => ({ id: item.id, resourceId: item.resource_id, productId: item.product_id, clientProductId: item.client_product_id ?? undefined, productName: productNames.get(item.product_id) ?? item.product_id, peopleCount: item.people_count ?? undefined, configurationLabel: item.configuration_label, normalUnitsPerDay: item.normal_units_per_day, maximumUnitsPerDay: item.maximum_units_per_day, validFrom: item.valid_from, validTo: item.valid_to ?? undefined, source: item.source, note: item.note ?? undefined, createdAt: item.created_at })),
     productionProducts: productOptions,
+    stockAllocations,
   });
+}
+
+type DbStockAllocation = Omit<DbAllocation, "order_line_id" | "result_destination"> & { order_line_id: null; product_id: string; result_destination: "stock" | null };
+
+function mapStockAllocation(row: DbStockAllocation, names: Map<string, string>): StockProductionAllocation {
+  return { id: row.id, productId: row.product_id, productName: names.get(row.product_id) ?? row.product_id, resourceId: row.resource_id ?? undefined,
+    productionResourceId: row.production_resource_id ?? undefined, capacityRuleId: row.capacity_rule_id ?? undefined,
+    plannedDate: row.planned_date, plannedQuantity: row.planned_quantity, actualQuantity: row.actual_quantity ?? undefined,
+    actualDate: row.actual_date ?? undefined, resultDestination: row.result_destination ?? undefined, status: row.status,
+    note: row.note ?? undefined, completedAt: row.completed_at ?? undefined, completionNote: row.completion_note ?? undefined,
+    createdAt: row.created_at, updatedAt: row.updated_at };
+}
+
+/** Producción por adelantado (sin pedido) en un rango de fechas, planificada o con resultado en ese rango. */
+export async function getStockProductionAllocations(from?: string, to?: string, products?: Product[]): Promise<StockProductionAllocation[]> {
+  const inRange = (item: { plannedDate: string; actualDate?: string }) => [item.plannedDate, item.actualDate].some((date) => date && (!from || date >= from) && (!to || date <= to));
+  if (useMemoryStore) return memoryStockAllocations.filter(inRange).map((item) => ({ ...item }));
+  const names = new Map((products ?? await getProducts()).map((product) => [product.id, productLabel(product)]));
+  const filters = [from ? `or=(planned_date.gte.${from},actual_date.gte.${from})` : "", to ? `planned_date=lte.${to}` : ""].filter(Boolean).join("&");
+  // Si la base todavía no tiene la migración de producción para stock, se sigue sin estas asignaciones.
+  const rows = await supabaseRequest<DbStockAllocation[]>(`/rest/v1/production_allocations?select=*&order_line_id=is.null${filters ? `&${filters}` : ""}&order=planned_date.asc,id.asc`).catch(() => []);
+  return rows.map((row) => mapStockAllocation(row, names)).filter(inRange);
+}
+
+export type StockProductionInput = { productId: string; resourceId: number | string; dates: string[]; quantity: number; note?: string };
+
+/** Planifica producción para stock: una asignación por día, sin cliente ni pedido. */
+export async function createStockProduction(input: StockProductionInput): Promise<StockProductionAllocation[]> {
+  const dates = [...new Set(input.dates)].sort();
+  if (!input.productId) throw new Error("Elegí el producto.");
+  if (!input.resourceId && input.resourceId !== 0) throw new Error("Elegí quién produce.");
+  if (!dates.length || dates.some((date) => !/^\d{4}-\d{2}-\d{2}$/.test(date) || new Date(`${date}T12:00:00Z`).toISOString().slice(0, 10) !== date)) throw new Error("Indicá fechas válidas.");
+  if (dates.length > 62) throw new Error("Planificá como máximo dos meses por vez.");
+  if (!Number.isInteger(input.quantity) || input.quantity <= 0) throw new Error("La cantidad por día debe ser un número entero mayor a cero.");
+  const products = await getProducts();
+  const product = products.find((item) => item.id === input.productId);
+  if (!product) throw new Error("Producto no encontrado.");
+  const note = input.note?.trim() || undefined;
+  if (useMemoryStore) {
+    const resource = memoryProductionResources.find((item) => String(item.id) === String(input.resourceId));
+    if (!resource) throw new Error("Recurso de producción no encontrado.");
+    const now = new Date().toISOString();
+    const created = dates.map<StockProductionAllocation>((date) => ({ id: `stock-allocation-${memoryProductionId++}`, productId: product.id, productName: productLabel(product),
+      resourceId: String(resource.id), productionResourceId: resource.id, plannedDate: date, plannedQuantity: input.quantity, status: "draft", note, createdAt: now, updatedAt: now }));
+    memoryStockAllocations.push(...created);
+    return created;
+  }
+  const rows = await supabaseServerRequest<DbStockAllocation[]>("/rest/v1/production_allocations?select=*", { method: "POST", prefer: "return=representation",
+    body: JSON.stringify(dates.map((date) => ({ order_line_id: null, product_id: product.id, resource_id: String(input.resourceId), production_resource_id: Number(input.resourceId),
+      planned_date: date, planned_quantity: input.quantity, status: "draft", note: note ?? null }))) });
+  const names = new Map([[product.id, productLabel(product)]]);
+  return rows.map((row) => mapStockAllocation(row, names));
+}
+
+export type StockProductionPlanItem = { productId: string; resourceId: number | string; plannedDate: string; plannedQuantity: number };
+
+/** Planificación para stock armada en pantallas: cada fila es un producto, un productor, un día y su cantidad. */
+export async function createStockProductionPlan(items: StockProductionPlanItem[], noteInput?: string): Promise<StockProductionAllocation[]> {
+  const valid = items.filter((item) => item.plannedQuantity > 0);
+  if (!valid.length) throw new Error("Indicá al menos una cantidad a producir.");
+  if (valid.length > 500) throw new Error("La planificación es demasiado grande: dividila en partes.");
+  const products = await getProducts();
+  const byId = new Map(products.map((product) => [product.id, product]));
+  for (const item of valid) {
+    if (!byId.has(item.productId)) throw new Error("Producto no encontrado.");
+    if (!item.resourceId && item.resourceId !== 0) throw new Error("Elegí quién produce.");
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(item.plannedDate) || new Date(`${item.plannedDate}T12:00:00Z`).toISOString().slice(0, 10) !== item.plannedDate) throw new Error("Indicá fechas válidas.");
+    if (!Number.isInteger(item.plannedQuantity)) throw new Error("Las cantidades deben ser números enteros.");
+  }
+  const note = noteInput?.trim() || undefined;
+  if (useMemoryStore) {
+    const now = new Date().toISOString();
+    const created = valid.map<StockProductionAllocation>((item) => {
+      const resource = memoryProductionResources.find((entry) => String(entry.id) === String(item.resourceId));
+      if (!resource) throw new Error("Recurso de producción no encontrado.");
+      const product = byId.get(item.productId)!;
+      return { id: `stock-allocation-${memoryProductionId++}`, productId: product.id, productName: productLabel(product), resourceId: String(resource.id), productionResourceId: resource.id,
+        plannedDate: item.plannedDate, plannedQuantity: item.plannedQuantity, status: "draft", note, createdAt: now, updatedAt: now };
+    });
+    memoryStockAllocations.push(...created);
+    return created;
+  }
+  const rows = await supabaseServerRequest<DbStockAllocation[]>("/rest/v1/production_allocations?select=*", { method: "POST", prefer: "return=representation",
+    body: JSON.stringify(valid.map((item) => ({ order_line_id: null, product_id: item.productId, resource_id: String(item.resourceId), production_resource_id: Number(item.resourceId),
+      planned_date: item.plannedDate, planned_quantity: item.plannedQuantity, status: "draft", note: note ?? null }))) });
+  const names = new Map(products.map((product) => [product.id, productLabel(product)]));
+  return rows.map((row) => mapStockAllocation(row, names));
+}
+
+/** Cancela una producción para stock que todavía no tiene resultado. */
+export async function cancelStockProduction(id: number | string) {
+  if (useMemoryStore) {
+    const allocation = memoryStockAllocations.find((item) => String(item.id) === String(id));
+    if (!allocation) return false;
+    if (allocation.status === "completed") throw new Error("Esta producción ya tiene un resultado registrado.");
+    allocation.status = "cancelled"; allocation.updatedAt = new Date().toISOString();
+    return true;
+  }
+  const rows = await supabaseServerRequest<Array<{ id: number }>>(`/rest/v1/production_allocations?id=eq.${encodeURIComponent(String(id))}&order_line_id=is.null&status=in.(draft,confirmed)&select=id`,
+    { method: "PATCH", prefer: "return=representation", body: JSON.stringify({ status: "cancelled", updated_at: new Date().toISOString() }) });
+  if (!rows.length) {
+    const existing = await supabaseServerRequest<Array<{ status: string }>>(`/rest/v1/production_allocations?id=eq.${encodeURIComponent(String(id))}&order_line_id=is.null&select=status`);
+    if (!existing.length) return false;
+    throw new Error("Esta producción ya tiene un resultado registrado o fue cancelada.");
+  }
+  return true;
 }
 
 function upsertMemory<T>(items: T[], predicate: (item: T) => boolean, value: T) {
@@ -1949,6 +2170,12 @@ export async function moveProductionAllocation(id: number | string, plannedDate:
   const parsed = new Date(`${plannedDate}T12:00:00Z`);
   if (!/^\d{4}-\d{2}-\d{2}$/.test(plannedDate) || Number.isNaN(parsed.getTime()) || parsed.toISOString().slice(0, 10) !== plannedDate) throw new Error("Seleccione una fecha válida.");
   if (useMemoryStore) {
+    const stock = memoryStockAllocations.find((item) => String(item.id) === String(id));
+    if (stock) {
+      if (stock.status !== "draft" && stock.status !== "confirmed") throw new Error("Solo se pueden mover asignaciones pendientes de producir.");
+      if (stock.plannedDate !== plannedDate) Object.assign(stock, { plannedDate, status: "draft", capacityRuleId: undefined, updatedAt: new Date().toISOString() });
+      return STOCK_PRODUCTION_ORDER_ID;
+    }
     const found = findMemoryAllocation(id);
     if (!found) return null;
     if (found.allocation.status !== "draft" && found.allocation.status !== "confirmed") throw new Error("Solo se pueden mover asignaciones pendientes de producir.");
@@ -1970,6 +2197,11 @@ export async function moveProductionAllocation(id: number | string, plannedDate:
   const allocation = rows[0];
   if (!allocation) return null;
   if (allocation.status !== "draft" && allocation.status !== "confirmed") throw new Error("Solo se pueden mover asignaciones pendientes de producir.");
+  if (!allocation.order_line_id) {
+    if (allocation.planned_date !== plannedDate) await supabaseServerRequest(`/rest/v1/production_allocations?id=eq.${encodeURIComponent(String(id))}&status=in.(draft,confirmed)`,
+      { method: "PATCH", body: JSON.stringify({ planned_date: plannedDate, status: "draft", capacity_rule_id: null, updated_at: new Date().toISOString() }) });
+    return STOCK_PRODUCTION_ORDER_ID;
+  }
   const order = (await getOrders()).find((item) => item.lines.some((line) => line.id === allocation.order_line_id));
   if (!order) return null;
   if (allocation.planned_date !== plannedDate) {
@@ -2059,6 +2291,19 @@ export async function recordProductionResult(id: number | string, actualQuantity
   if (actualQuantity > 0 && destination !== "client" && destination !== "stock") throw new Error("Indique si la producción va al cliente o a stock.");
   if (!useMemoryStore) {
     await supabaseServerRequest<boolean>("/rest/v1/rpc/record_production_result_v1", { method: "POST", body: JSON.stringify({ p_allocation_id: id, p_actual_quantity: actualQuantity, p_actual_date: actualDate, p_destination: actualQuantity ? destination : null, p_note: note?.trim() || null }) });
+    return true;
+  }
+  const stock = memoryStockAllocations.find((item) => String(item.id) === String(id));
+  if (stock) {
+    if (stock.status !== "draft" && stock.status !== "confirmed") throw new Error("Esta asignación ya tiene un resultado o fue cancelada.");
+    const product = memoryProducts.find((item) => item.id === stock.productId);
+    if (!product) throw new Error("Producto no encontrado.");
+    const now = new Date().toISOString();
+    if (actualQuantity > 0) memoryStockMovements.push({ id: `movement-${memoryTreatmentId++}`, productId: product.id,
+      stockState: product.requiresTreatment ? "pending_treatment" : "ready", quantity: actualQuantity, movementType: "production_receipt",
+      productionAllocationId: id, transformationId: crypto.randomUUID(), performedAt: new Date(`${actualDate}T12:00:00-03:00`).toISOString(),
+      responsible: "Producción", note: note?.trim() || "Producción para stock", createdAt: now });
+    Object.assign(stock, { actualQuantity, actualDate, resultDestination: actualQuantity ? "stock" : undefined, completedAt: now, completionNote: note?.trim() || undefined, status: "completed", updatedAt: now });
     return true;
   }
   const found = findMemoryAllocation(id);

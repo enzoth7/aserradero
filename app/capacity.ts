@@ -1,4 +1,4 @@
-import { getOrderOperationalStatus, getOrderPlannedDate, isOrderClosed, type CapacityOperation, type CapacityStatus, type OperationOrder, type Provider, type TransportSource } from "./data.ts";
+import { getOrderOperationalStatus, getOrderPlannedDate, isOrderClosed, type CapacityOperation, type CapacityStatus, type OperationOrder, type Provider, type TransportSource, type StockProductionAllocation } from "./data.ts";
 import {
   buildProductionCapacity,
   type ProductionCapacityRule,
@@ -44,7 +44,7 @@ function adjustedCapacity(base: number | undefined, adjustment: number) {
   return Math.max((base ?? 0) + adjustment, 0);
 }
 
-export function buildCapacitySnapshot(input: { from: string; to: string; rules: CapacityRule[]; internalDefaults: InternalProductionDefault[]; availablePeople?: number; externalDefaults: ExternalProductionDefault[]; transportDefaults: TransportCapacityDefault[]; adjustments: CapacityAdjustment[]; orders: OperationOrder[]; providers: Provider[]; productionResources?: ProductionResource[]; productionRules?: ProductionCapacityRule[]; productionProducts?: ProductionProduct[] }): CapacitySnapshot {
+export function buildCapacitySnapshot(input: { from: string; to: string; rules: CapacityRule[]; internalDefaults: InternalProductionDefault[]; availablePeople?: number; externalDefaults: ExternalProductionDefault[]; transportDefaults: TransportCapacityDefault[]; adjustments: CapacityAdjustment[]; orders: OperationOrder[]; providers: Provider[]; productionResources?: ProductionResource[]; productionRules?: ProductionCapacityRule[]; productionProducts?: ProductionProduct[]; stockAllocations?: StockProductionAllocation[] }): CapacitySnapshot {
   const providerNames = new Map(input.providers.map((provider) => [provider.id, provider.name]));
   const activeOrders = input.orders.filter((order) => !isOrderClosed(order));
   const logisticsOrders = input.orders.filter((order) => getOrderOperationalStatus(order) !== "cancelled");
@@ -161,6 +161,7 @@ export function buildCapacitySnapshot(input: { from: string; to: string; rules: 
     rules: input.productionRules ?? [],
     products: input.productionProducts ?? [],
     orders: input.orders,
+    stockAllocations: input.stockAllocations,
   });
   return { from: input.from, to: input.to, rules: input.rules, internalDefaults: input.internalDefaults, internalTeam, externalDefaults: input.externalDefaults, transportDefaults: input.transportDefaults, adjustments: input.adjustments, days, production };
 }

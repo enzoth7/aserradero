@@ -120,6 +120,10 @@ export function UruguayTravelMap({ clients, selectedClientId, routes, editDestin
             row.append(name, data); card.append(row);
           }
           hit.bindPopup(card, { maxWidth: 280 });
+        } else if (run.destinationLatitude !== undefined && run.destinationLongitude !== undefined) {
+          // Sin recorrido calculado: línea recta punteada como referencia hasta que se calcule la ruta.
+          L.polyline([origin, [run.destinationLatitude, run.destinationLongitude]], { color, weight: 3, opacity: 0.8, dashArray: "6 8" })
+            .addTo(map).bindTooltip(`${title}: recorrido sin calcular`, { sticky: true });
         }
         if (run.destinationLatitude !== undefined && run.destinationLongitude !== undefined) {
           const destinationLabel = document.createElement("span");

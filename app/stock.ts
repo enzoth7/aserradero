@@ -23,7 +23,7 @@ export function scopeStockInventory(rows: StockSummaryRow[], orders: OperationOr
   });
 }
 
-export type StockQuantityField = "pending" | "ready" | "reserved" | "available";
+export type StockQuantityField = "pending" | "ready" | "reserved" | "available" | "physical";
 
 export type StockOrderCommitment = {
   orderId: string;
@@ -47,8 +47,8 @@ export type StockSummaryRow = {
 };
 
 export function stockQuantityBreakdown(row: StockSummaryRow, field: StockQuantityField) {
-  const includesPending = field === "pending" || field === "reserved";
-  const includesReady = field === "ready" || field === "reserved";
+  const includesPending = field === "pending" || field === "reserved" || field === "physical";
+  const includesReady = field === "ready" || field === "reserved" || field === "physical";
   const readyReserved = Math.max(row.ready - row.available, 0);
   const pendingReserved = Math.max(row.reserved - readyReserved, 0);
   const expectedPending = includesPending ? pendingReserved : 0;
@@ -73,8 +73,33 @@ export type StockDetail = {
   movements: StockMovement[];
 };
 
+/** Columnas de stock como las cuenta planta: sin HT, con HT y total. Un producto que no lleva HT siempre está sin HT. */
+export type StockPlantColumn = "withoutHT" | "withHT" | "total";
+export const stockPlantColumns: ReadonlyArray<{ column: StockPlantColumn; label: string }> = [
+  { column: "withoutHT", label: "Sin HT" },
+  { column: "withHT", label: "Con HT" },
+  { column: "total", label: "Total" },
+];
+export function stockPlantQuantity(row: Pick<StockSummaryRow, "product" | "pending" | "ready" | "physical">, column: StockPlantColumn) {
+  if (column === "total") return row.physical;
+  const treated = row.product.requiresTreatment !== false;
+  if (column === "withHT") return treated ? row.ready : 0;
+  return treated ? row.pending : row.pending + row.ready;
+}
+/** Saldo del libro que explica cada columna, para ver a qué cliente está comprometido. */
+export function stockPlantField(row: Pick<StockSummaryRow, "product">, column: StockPlantColumn): StockQuantityField {
+  if (column === "total") return "physical";
+  if (column === "withHT") return "ready";
+  return row.product.requiresTreatment !== false ? "pending" : "ready";
+}
+
 export function movementStateLabel(state: StockState) {
   return state === "pending_treatment" ? "Pendiente de HT" : "Listo";
+}
+
+/** Planta cuenta el stock como sin HT o con HT: un producto que no lleva HT siempre está sin HT. */
+export function stockStateLabel(state: StockState, requiresTreatment: boolean) {
+  return state === "ready" && requiresTreatment ? "Con HT" : "Sin HT";
 }
 
 export function balanceAfterMovement(current: number, movement: Pick<StockMovement, "quantity">) {
@@ -86,16 +111,18 @@ export function orderStockReservations(orders: OperationOrder[], products: Produ
   const reserved = new Map<string, { pending: number; ready: number; orders: StockOrderCommitment[] }>();
   for (const order of orders.filter((item) => getOrderOperationalStatus(item) !== "cancelled")) for (const line of order.lines) {
     if (!line.productId) continue;
-    const producedForOrder = (line.productionAllocations ?? []).reduce((sum, allocation) => sum + (allocation.status === "completed" && allocation.resultDestination !== "stock" ? Math.max(allocation.actualQuantity ?? 0, 0) : 0), 0);
-    const treated = line.treatedQuantity ?? 0;
+    const stockReady = Math.max(line.stockReadyQuantity ?? 0, 0);
+    const producedForOrder = (line.productionAllocations ?? []).reduce((sum, allocation) => sum + (allocation.status === "completed" && allocation.resultDestination !== "stock" ? Math.max(allocation.actualQuantity ?? 0, 0) : 0), 0)
+      + Math.max(line.stockPendingQuantity ?? 0, 0);
+    const treated = (line.treatedQuantity ?? 0) + stockReady;
     const shipmentLines = (order.shipments ?? []).filter((shipment) => shipment.status !== "cancelled").flatMap((shipment) => shipment.lines.filter((item) => item.orderLineId === line.id).map((item) => ({ item, dispatched: Boolean(shipment.dispatchedAt) || shipment.status === "dispatched" })));
     const delivered = shipmentLines.reduce((sum, { item }) => sum + item.deliveredQuantity, 0);
     const shipped = shipmentLines.reduce((sum, { item, dispatched }) => sum + (dispatched ? item.loadedQuantity ?? item.plannedQuantity : item.deliveredQuantity), 0);
     const openQuantity = Math.max(line.quantity - delivered, 0);
     const requiresTreatment = productMap.get(line.productId)?.requiresTreatment === true;
-    const readyForOrder = requiresTreatment ? treated : producedForOrder;
+    const readyForOrder = requiresTreatment ? treated : producedForOrder + stockReady;
     const ready = Math.min(openQuantity, Math.max(readyForOrder - shipped, line.readyReservedQuantity ?? 0, 0));
-    const pending = Math.min(Math.max(openQuantity - ready, 0), requiresTreatment ? Math.max(producedForOrder - treated, 0) : 0);
+    const pending = Math.min(Math.max(openQuantity - ready, 0), requiresTreatment ? Math.max(producedForOrder + stockReady - treated, 0) : 0);
     if (pending === 0 && ready === 0) continue;
     const current = reserved.get(line.productId) ?? { pending: 0, ready: 0, orders: [] };
     current.pending += pending;

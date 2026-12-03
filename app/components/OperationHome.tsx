@@ -2,7 +2,7 @@ import { CalendarDays, ClipboardList } from "lucide-react";
 import { lazy, Suspense, useEffect, useMemo, useState } from "react";
 import { getOrderOperationalStatus, getOrderPlannedDate, isOrderClosed, orderOperationalStatusLabels, type OperationOrder, type OrderOperationalStatus } from "../data";
 import { orderNeedsDrying } from "./PhaseViews";
-import { scopeStockInventory, type StockSummaryRow } from "../stock";
+import { scopeStockInventory, stockPlantQuantity, type StockSummaryRow } from "../stock";
 import { AppLink } from "../navigation-client";
 import type { DeliveryChartPoint, OrderStatusChartPoint, StockChartPoint } from "./HomeCharts";
 import { useCountUp } from "../motion";
@@ -103,10 +103,9 @@ export default function OperationHome({ orders, treatmentProductIds, onOpenOrder
     });
   }, [active, today]);
   const stockChart = useMemo((): StockChartPoint[] => [
-    { label: "Pendiente de HT", count: stock.rows.reduce((total, row) => total + (row.pending || 0), 0), color: "#B58900" },
-    { label: "Listo", count: stock.rows.reduce((total, row) => total + (row.ready || 0), 0), color: "#41515E" },
-    { label: "Reservado", count: stock.rows.reduce((total, row) => total + (row.reserved || 0), 0), color: "#3E6E9A" },
-    { label: "Disponible", count: stock.rows.reduce((total, row) => total + (row.available || 0), 0), color: "#277448" },
+    { label: "Sin HT", count: stock.rows.reduce((total, row) => total + stockPlantQuantity(row, "withoutHT"), 0), color: "#B58900" },
+    { label: "Con HT", count: stock.rows.reduce((total, row) => total + stockPlantQuantity(row, "withHT"), 0), color: "#277448" },
+    { label: "Total", count: stock.rows.reduce((total, row) => total + stockPlantQuantity(row, "total"), 0), color: "#41515E" },
   ], [stock.rows]);
   const orderStatusChart = useMemo((): OrderStatusChartPoint[] => stageGroups
     .map(({ statuses, color }) => ({ label: orderOperationalStatusLabels[statuses[0]], count: active.filter((order) => statuses.includes(getOrderOperationalStatus(order))).length, color }))
@@ -133,7 +132,7 @@ export default function OperationHome({ orders, treatmentProductIds, onOpenOrder
         <div className="home-chart-body"><Suspense fallback={<div className="home-chart-message">Cargando gráfico…</div>}><DeliveryLineChart data={deliveryChart} /></Suspense></div>
       </section>
       <section className="home-panel home-chart-panel" aria-labelledby="home-stock-chart-title">
-        <div className="home-panel-heading"><div><h2 id="home-stock-chart-title">Stock por estado</h2><div className="home-panel-description">Unidades, listo incluye reservado</div></div><AppLink href="/stock">Ver stock</AppLink></div>
+        <div className="home-panel-heading"><div><h2 id="home-stock-chart-title">Stock en planta</h2><div className="home-panel-description">Unidades sin HT, con HT y total</div></div><AppLink href="/stock">Ver stock</AppLink></div>
         <div className="home-chart-body">{stock.status === "loading" ? <div className="home-chart-message" role="status">Cargando stock…</div> : stock.status === "error" ? <div className="home-chart-message" role="alert">No se pudo cargar el stock.</div> : !stockChart.some(({ count }) => count > 0) ? <div className="home-chart-message">Todavía no hay unidades de stock para comparar.</div> : <Suspense fallback={<div className="home-chart-message">Cargando gráfico…</div>}><StockBarsChart data={stockChart} /></Suspense>}</div>
       </section>
     </div>

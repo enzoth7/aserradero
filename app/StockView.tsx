@@ -6,7 +6,7 @@ import { AsyncButton, FieldError, LoadingState, ModalShell } from "./components/
 import SortHeader, { compareValues, type SortState } from "./components/SortHeader";
 import { canonicalProductName } from "./classification";
 import type { OperationOrder, Provider } from "./data";
-import { movementStateLabel, orderStockReservations, scopeStockInventory, stockQuantityBreakdown, type StockDetail, type StockInventoryScope, type StockQuantityField, type StockSummaryRow } from "./stock";
+import { orderStockReservations, scopeStockInventory, stockPlantColumns, stockPlantField, stockPlantQuantity, stockQuantityBreakdown, stockStateLabel, type StockDetail, type StockInventoryScope, type StockPlantColumn, type StockQuantityField, type StockSummaryRow } from "./stock";
 
 const number = new Intl.NumberFormat("es-UY", { maximumFractionDigits: 1 });
 const dateTime = new Intl.DateTimeFormat("es-UY", { dateStyle: "short", timeStyle: "short", timeZone: "America/Montevideo" });
@@ -21,14 +21,8 @@ function localDateTimeValue() {
 function productName(row: StockSummaryRow) { return canonicalProductName(row.product.stockName ?? [row.product.kind, row.product.measure].filter(Boolean).join(" ")); }
 
 type StockPagePayload = { stock: StockSummaryRow[]; providers: Provider[] };
-const stockKpis = [
-  { field: "pending", label: "Pendiente de HT" },
-  { field: "ready", label: "Listo" },
-  { field: "reserved", label: "Reservado" },
-  { field: "available", label: "Disponible" },
-] as const;
-type StockSummaryFilter = StockQuantityField | "";
-type StockSortKey = "name" | "code" | "measure" | StockQuantityField;
+type StockSummaryFilter = StockPlantColumn | "";
+type StockSortKey = "name" | "code" | "measure" | StockPlantColumn;
 
 async function requestStockPage(): Promise<StockPagePayload> {
   const [stockResponse, providersResponse] = await Promise.all([fetch("/api/stock/summary?destinos=1"), fetch("/api/providers")]);
@@ -62,7 +56,7 @@ async function requestStockDetail(productId: string): Promise<StockDetail> {
 export function StockEntryModal({ rows, providers, onClose, onSaved }: { rows: StockSummaryRow[]; providers: Provider[]; onClose: () => void; onSaved: () => void }) {
   const [saving, setSaving] = useState(false); const [error, setError] = useState(""); const [movementType, setMovementType] = useState("supplier_receipt");
   const submit = async (event: FormEvent<HTMLFormElement>) => { event.preventDefault(); setSaving(true); setError(""); const form = new FormData(event.currentTarget); const response = await fetch("/api/stock/movements/receipts", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ productId: form.get("productId"), stockState: form.get("stockState"), quantity: Number(form.get("quantity")), movementType, providerId: form.get("providerId") || undefined, sourceReference: form.get("sourceReference"), occurredAt: new Date(String(form.get("occurredAt"))).toISOString(), responsible: form.get("responsible"), note: form.get("note") }) }); const payload = await response.json() as { error?: string }; setSaving(false); if (!response.ok) return setError(payload.error ?? "No se pudo registrar la entrada."); onSaved(); };
-  return <ModalShell title="Registrar entrada de stock" description="Suma unidades al libro; el movimiento original queda inmutable." onClose={onClose}><form className="stock-action-form" onSubmit={submit}><label className="field-wide">Producto<select name="productId" required><option value="" disabled>Seleccionar producto</option>{rows.map((row) => <option value={row.product.id} key={row.product.id}>{productName(row)}</option>)}</select></label><label>Origen<select value={movementType} onChange={(event) => setMovementType(event.target.value)}><option value="supplier_receipt">Recepción de proveedor</option><option value="internal_production">Producción interna</option><option value="return">Devolución</option></select></label><label>Estado<select name="stockState"><option value="pending_treatment">Pendiente de HT</option><option value="ready">Listo</option></select></label>{movementType === "supplier_receipt" && <label>Proveedor<select name="providerId" required><option value="" disabled>Seleccionar</option>{providers.filter((provider) => provider.type !== "Transporte").map((provider) => <option key={provider.id} value={provider.id}>{provider.name}</option>)}</select></label>}<label>Cantidad<input name="quantity" type="number" min="1" step="1" required /></label><label>Momento<input name="occurredAt" type="datetime-local" defaultValue={localDateTimeValue()} required /></label><label>Responsable<input name="responsible" required /></label><label>Referencia<input name="sourceReference" placeholder="Remito, lote u OC" /></label><label className="field-wide">Observación<textarea name="note" rows={2} /></label><FieldError id="stock-entry-error">{error}</FieldError><div className="modal-actions"><button type="button" className="secondary-button" onClick={onClose}>Cancelar</button><AsyncButton type="submit" className="primary-button" loading={saving}>Registrar entrada</AsyncButton></div></form></ModalShell>;
+  return <ModalShell title="Registrar entrada de stock" description="Suma unidades al libro; el movimiento original queda inmutable." onClose={onClose}><form className="stock-action-form" onSubmit={submit}><label className="field-wide">Producto<select name="productId" required><option value="" disabled>Seleccionar producto</option>{rows.map((row) => <option value={row.product.id} key={row.product.id}>{productName(row)}</option>)}</select></label><label>Origen<select value={movementType} onChange={(event) => setMovementType(event.target.value)}><option value="supplier_receipt">Recepción de proveedor</option><option value="internal_production">Producción interna</option><option value="return">Devolución</option></select></label><label>Estado<select name="stockState"><option value="pending_treatment">Sin HT, necesita HT</option><option value="ready">Con HT o no lo necesita</option></select></label>{movementType === "supplier_receipt" && <label>Proveedor<select name="providerId" required><option value="" disabled>Seleccionar</option>{providers.filter((provider) => provider.type !== "Transporte").map((provider) => <option key={provider.id} value={provider.id}>{provider.name}</option>)}</select></label>}<label>Cantidad<input name="quantity" type="number" min="1" step="1" required /></label><label>Momento<input name="occurredAt" type="datetime-local" defaultValue={localDateTimeValue()} required /></label><label>Responsable<input name="responsible" required /></label><label>Referencia<input name="sourceReference" placeholder="Remito, lote u OC" /></label><label className="field-wide">Observación<textarea name="note" rows={2} /></label><FieldError id="stock-entry-error">{error}</FieldError><div className="modal-actions"><button type="button" className="secondary-button" onClick={onClose}>Cancelar</button><AsyncButton type="submit" className="primary-button" loading={saving}>Registrar entrada</AsyncButton></div></form></ModalShell>;
 }
 
 function StockDetailModal({ row, onClose, onChanged }: { row: StockSummaryRow; onClose: () => void; onChanged: () => void }) {
@@ -106,17 +100,14 @@ function StockDetailModal({ row, onClose, onChanged }: { row: StockSummaryRow; o
       {error && <p className="field-error" role="alert">{error}</p>}
       {!detail ? <LoadingState label="Cargando detalle de stock" rows={6} /> : <>
         <section className="stock-detail-balance" aria-label="Saldos del producto">
-          <div><small>Pendiente de HT</small><strong>{number.format(detail.summary.pending)}</strong></div>
-          <div><small>Listo</small><strong>{number.format(detail.summary.ready)}</strong></div>
-          <div><small>Reservado</small><strong>{number.format(detail.summary.reserved)}</strong></div>
-          <div><small>Disponible</small><strong>{number.format(detail.summary.available)}</strong></div>
+          {stockPlantColumns.map(({ column, label }) => <div key={column}><small>{label}</small><strong>{number.format(stockPlantQuantity(detail.summary, column))}</strong></div>)}
         </section>
 
         <div className="stock-detail-sections">
           <details className="stock-detail-section">
             <summary><span><strong>Movimientos</strong><small>{detail.movements.length} movimientos recientes</small></span><ChevronRight size={18} aria-hidden="true" /></summary>
             <div className="stock-detail-section-body stock-movement-list">
-              {detail.movements.map((movement) => <article key={movement.id}><i className={movement.quantity > 0 ? "positive" : "negative"}>{movement.quantity > 0 ? "+" : "−"}</i><div><strong>{movementCopy[movement.movementType] ?? movement.movementType}</strong><small>{movementStateLabel(movement.stockState)}, {dateTime.format(new Date(movement.performedAt))}</small><span>{movement.responsible}{movement.remittance ? `, Remito ${movement.remittance}` : ""}</span>{movement.note && <p>{movement.note}</p>}</div><b>{movement.quantity > 0 ? "+" : ""}{number.format(movement.quantity)}</b>{["internal_production", "supplier_receipt", "return", "waste", "adjustment"].includes(movement.movementType) && !movement.correctionOfMovementId && <button type="button" title="Revertir movimiento" aria-label={`Revertir movimiento ${movement.id}`} disabled={reversing === String(movement.id)} onClick={() => void reverse(movement.id)}><RotateCcw size={14} /></button>}</article>)}
+              {detail.movements.map((movement) => <article key={movement.id}><i className={movement.quantity > 0 ? "positive" : "negative"}>{movement.quantity > 0 ? "+" : "−"}</i><div><strong>{movementCopy[movement.movementType] ?? movement.movementType}</strong><small>{stockStateLabel(movement.stockState, row.product.requiresTreatment !== false)}, {dateTime.format(new Date(movement.performedAt))}</small><span>{movement.responsible}{movement.remittance ? `, Remito ${movement.remittance}` : ""}</span>{movement.note && <p>{movement.note}</p>}</div><b>{movement.quantity > 0 ? "+" : ""}{number.format(movement.quantity)}</b>{["internal_production", "supplier_receipt", "return", "waste", "adjustment"].includes(movement.movementType) && !movement.correctionOfMovementId && <button type="button" title="Revertir movimiento" aria-label={`Revertir movimiento ${movement.id}`} disabled={reversing === String(movement.id)} onClick={() => void reverse(movement.id)}><RotateCcw size={14} /></button>}</article>)}
             </div>
           </details>
         </div>
@@ -142,7 +133,7 @@ function StockDestinationModal({ row, field, label, onClose }: { row: StockSumma
   </ModalShell>;
 }
 
-export default function StockView({ scope, focusProductId }: { scope: StockInventoryScope; focusProductId?: string }) {
+export default function StockView({ scope, focusProductId }: { scope: StockInventoryScope | "clients"; focusProductId?: string }) {
   const [payload, setPayload] = useState<StockPagePayload>({ stock: [], providers: [] });
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
@@ -163,8 +154,57 @@ export default function StockView({ scope, focusProductId }: { scope: StockInven
   }, []);
 
   const rows = useMemo(() => payload.stock.filter((row) => row.inventoryScope === scope), [payload.stock, scope]);
+  if (scope === "clients") return <StockByClient rows={payload.stock} loading={loading} error={error} />;
   const title = scope === "pamer" ? "Stock Pamer" : "Stock general";
   return <StockInventory key={scope} title={title} rows={rows} providers={payload.providers} loading={loading} error={error} onChanged={load} focusProductId={focusProductId} />;
+}
+
+type ClientStockRow = { key: string; client: string; product: string; code?: string; references: string[]; withoutHT: number; withHT: number; total: number };
+
+/** Cuánto stock (sin HT y con HT) está reservado para cada cliente por sus pedidos abiertos. */
+function StockByClient({ rows, loading, error }: { rows: StockSummaryRow[]; loading: boolean; error: string }) {
+  const table = useMemo(() => {
+    const grouped = new Map<string, ClientStockRow>();
+    for (const row of rows) for (const entry of row.orderCommitments ?? []) {
+      const treated = row.product.requiresTreatment !== false;
+      const withHT = treated ? entry.ready : 0;
+      const withoutHT = treated ? entry.pending : entry.pending + entry.ready;
+      if (withHT + withoutHT <= 0) continue;
+      const key = `${entry.client}|${row.product.id}`;
+      const current = grouped.get(key) ?? { key, client: entry.client, product: productName(row), code: row.product.code, references: [], withoutHT: 0, withHT: 0, total: 0 };
+      current.withoutHT += withoutHT; current.withHT += withHT; current.total += withoutHT + withHT;
+      if (!current.references.includes(entry.reference)) current.references.push(entry.reference);
+      grouped.set(key, current);
+    }
+    return [...grouped.values()].sort((a, b) => a.client.localeCompare(b.client, "es") || a.product.localeCompare(b.product, "es"));
+  }, [rows]);
+  const visible = table;
+  const sum = (column: "withoutHT" | "withHT" | "total") => visible.reduce((total, row) => total + row[column], 0);
+  return <section className="stock-page" aria-labelledby="stock-clients-title">
+    <div className="module-surface stock-header"><div><h2 id="stock-clients-title">Stock clientes</h2></div></div>
+    {error && <p className="capacity-error" role="alert">{error}</p>}
+    <section className="stock-kpis" aria-label="Totales reservados">
+      <div className="stock-kpi-withoutHT"><strong>{number.format(sum("withoutHT"))}</strong><small>Sin HT</small></div>
+      <div className="stock-kpi-withHT"><strong>{number.format(sum("withHT"))}</strong><small>Con HT</small></div>
+      <div className="stock-kpi-total"><strong>{number.format(sum("total"))}</strong><small>Total reservado</small></div>
+    </section>
+    <section className="module-surface stock-table-surface">
+      {loading && !rows.length ? <LoadingState label="Cargando stock de clientes" rows={8} /> : visible.length ? <div className="stock-table-wrap">
+        <table className="stock-table stock-clients-table">
+          <thead><tr><th scope="col">Cliente</th><th scope="col">Artículo</th><th scope="col">Código</th><th scope="col">Pedidos</th><th scope="col" className="num">Sin HT</th><th scope="col" className="num">Con HT</th><th scope="col" className="num">Total</th></tr></thead>
+          <tbody>{visible.map((row) => <tr key={row.key}>
+            <td><strong>{row.client}</strong></td>
+            <td>{row.product}</td>
+            <td>{row.code ?? "—"}</td>
+            <td>{row.references.join(", ")}</td>
+            <td className="stock-quantity">{number.format(row.withoutHT)}</td>
+            <td className="stock-quantity">{number.format(row.withHT)}</td>
+            <td className="stock-quantity has-stock">{number.format(row.total)}</td>
+          </tr>)}</tbody>
+        </table>
+      </div> : <p className="stock-empty-copy">Ningún cliente tiene stock reservado.</p>}
+    </section>
+  </section>;
 }
 
 function StockInventory({ title, rows, providers, loading, error, onChanged, focusProductId }: { title: string; rows: StockSummaryRow[]; providers: Provider[]; loading: boolean; error: string; onChanged: () => Promise<void>; focusProductId?: string }) {
@@ -175,15 +215,16 @@ function StockInventory({ title, rows, providers, loading, error, onChanged, foc
   const [seenFocus, setSeenFocus] = useState(focusProductId);
   if (seenFocus !== focusProductId) { setSeenFocus(focusProductId); if (focusProductId) setSelectedId(focusProductId); }
   const [destination, setDestination] = useState<{ productId: string; field: StockQuantityField; label: string } | null>(null);
+  const plant = (row: StockSummaryRow, column: StockPlantColumn) => stockPlantQuantity(row, column);
   const [entry, setEntry] = useState(false);
   const selected = rows.find((row) => row.product.id === selectedId);
   const destinationRow = rows.find((row) => row.product.id === destination?.productId);
   const visible = useMemo(() => {
     const normalized = query.trim().toLocaleLowerCase("es");
-    return rows.filter((row) => (!summaryFilter || row[summaryFilter] > 0) && (!normalized || [productName(row), row.product.measure, row.product.code].some((value) => value?.toLocaleLowerCase("es").includes(normalized))))
+    return rows.filter((row) => (!summaryFilter || stockPlantQuantity(row, summaryFilter) > 0) && (!normalized || [productName(row), row.product.measure, row.product.code].some((value) => value?.toLocaleLowerCase("es").includes(normalized))))
       .sort((a, b) => {
         if (!sort) return productName(a).localeCompare(productName(b), "es");
-        const value = (row: StockSummaryRow) => sort.key === "name" ? productName(row) : sort.key === "code" ? row.product.code : sort.key === "measure" ? row.product.measure : row[sort.key];
+        const value = (row: StockSummaryRow) => sort.key === "name" ? productName(row) : sort.key === "code" ? row.product.code : sort.key === "measure" ? row.product.measure : stockPlantQuantity(row, sort.key);
         return compareValues(value(a), value(b), sort.direction) || productName(a).localeCompare(productName(b), "es");
       });
   }, [query, rows, summaryFilter, sort]);
@@ -195,8 +236,8 @@ function StockInventory({ title, rows, providers, loading, error, onChanged, foc
     </div>
     {error && <p className="capacity-error" role="alert">{error}</p>}
     <section className="stock-kpis" aria-label="Filtros rápidos de stock">
-      {stockKpis.map(({ field, label }) => <button key={field} type="button" className={`stock-kpi-${field}`} data-kpi={field} aria-pressed={summaryFilter === field} onClick={() => setSummaryFilter((current) => current === field ? "" : field)}>
-        <strong>{number.format(rows.reduce((sum, row) => sum + row[field], 0))}</strong>
+      {stockPlantColumns.map(({ column, label }) => <button key={column} type="button" className={`stock-kpi-${column}`} data-kpi={column} aria-pressed={summaryFilter === column} onClick={() => setSummaryFilter((current) => current === column ? "" : column)}>
+        <strong>{number.format(rows.reduce((sum, row) => sum + plant(row, column), 0))}</strong>
         <small>{label}</small>
       </button>)}
     </section>
@@ -209,15 +250,15 @@ function StockInventory({ title, rows, providers, loading, error, onChanged, foc
         <table className="stock-table" data-column-filters="off">
           <thead><tr>
             {([["name", "Artículo", false], ["code", "Código", false], ["measure", "Medida", false]] as const).map(([key, label, numeric]) => <th key={key} scope="col" aria-sort={sort?.key === key ? (sort.direction === "asc" ? "ascending" : "descending") : undefined}><SortHeader label={label} sortKey={key} sort={sort} onSort={setSort} numeric={numeric} /></th>)}
-            {stockKpis.map(({ field, label }) => <th key={field} scope="col" aria-sort={sort?.key === field ? (sort.direction === "asc" ? "ascending" : "descending") : undefined}><SortHeader label={label} sortKey={field} sort={sort} onSort={setSort} numeric /></th>)}
+            {stockPlantColumns.map(({ column, label }) => <th key={column} scope="col" aria-sort={sort?.key === column ? (sort.direction === "asc" ? "ascending" : "descending") : undefined}><SortHeader label={label} sortKey={column} sort={sort} onSort={setSort} numeric /></th>)}
             <th scope="col">Acciones</th>
           </tr></thead>
           <tbody>{visible.map((row) => <tr key={row.product.id}>
             <td><button type="button" onClick={() => setSelectedId(row.product.id)}><strong>{productName(row)}</strong></button></td>
             <td>{row.product.code ?? "—"}</td>
             <td>{row.product.measure ?? "Sin medida"}</td>
-            {stockKpis.map(({ field, label }) => <td key={field} className={row[field] > 0 ? "stock-quantity has-stock" : "stock-quantity"}>
-              <button type="button" className="stock-quantity-link" aria-label={`${label}: ${number.format(row[field])} unidades de ${productName(row)}. Ver destino`} onClick={() => setDestination({ productId: row.product.id, field, label })}>{number.format(row[field])}</button>
+            {stockPlantColumns.map(({ column, label }) => <td key={column} className={plant(row, column) > 0 ? "stock-quantity has-stock" : "stock-quantity"}>
+              <button type="button" className="stock-quantity-link" aria-label={`${label}: ${number.format(plant(row, column))} unidades de ${productName(row)}. Ver a qué cliente está reservado`} onClick={() => setDestination({ productId: row.product.id, field: stockPlantField(row, column), label })}>{number.format(plant(row, column))}</button>
             </td>)}
             <td className="stock-row-actions" />
           </tr>)}</tbody>

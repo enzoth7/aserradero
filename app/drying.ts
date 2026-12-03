@@ -1,5 +1,5 @@
 import { canonicalProductName } from "./classification";
-import type { OperationOrder, OrderLine, Product } from "./data";
+import { type OperationOrder, type OrderLine, type Product } from "./data";
 import { productLabel } from "./master-data";
 
 export const dryingDayMs = 86_400_000;
@@ -8,6 +8,8 @@ export const shiftDryingDay = (date: string, days: number) =>
   new Date(parseDryingDay(date).valueOf() + days * dryingDayMs).toISOString().slice(0, 10);
 
 export function lineNeedsDrying(line: OrderLine, productsRequiringTreatment: Set<string>) {
+  // Lo que salió de stock con HT ya está tratado: si cubre toda la línea, no pasa por el secadero.
+  if (line.quantity - Math.max(line.stockReadyQuantity ?? 0, 0) <= 0) return false;
   return Boolean(line.requiresTreatment || (line.productId && productsRequiringTreatment.has(line.productId)));
 }
 
@@ -15,8 +17,10 @@ export function dryingOrderLines(order: OperationOrder, products: Product[], pro
   return order.lines.filter((line) => lineNeedsDrying(line, productsRequiringTreatment)).map((line) => {
     const product = products.find((item) => item.id === line.productId);
     const completed = (line.productionAllocations ?? []).filter((allocation) => allocation.status === "completed");
-    const producedForOrder = completed.reduce((sum, allocation) => sum + (allocation.resultDestination === "stock" ? 0 : Math.max(allocation.actualQuantity ?? 0, 0)), 0);
-    const planned = producedForOrder || line.quantity;
+    // Lo tomado de stock sin HT está físicamente listo para entrar al secadero.
+    const producedForOrder = completed.reduce((sum, allocation) => sum + (allocation.resultDestination === "stock" ? 0 : Math.max(allocation.actualQuantity ?? 0, 0)), 0)
+      + Math.max(line.stockPendingQuantity ?? 0, 0);
+    const planned = producedForOrder || Math.max(line.quantity - Math.max(line.stockReadyQuantity ?? 0, 0), 0);
     const treated = line.treatedQuantity ?? 0;
     const pending = Math.max(producedForOrder - treated, 0);
     return {

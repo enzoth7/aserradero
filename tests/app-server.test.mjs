@@ -313,7 +313,7 @@ test("muestra el catálogo de productos en columnas separadas", async () => {
   const measureKeys = apiProducts.map((product) => `${product.kind}|${product.measure ?? "sin medida"}`);
   assert.equal(new Set(measureKeys).size, measureKeys.length);
   assert.ok(apiProducts.every((product) => Array.isArray(product.clientNames)));
-  assert.ok(apiProducts.every((product) => Object.keys(product).every((field) => ["id", "kind", "measure", "heightCm", "requiresTreatment", "stockName", "code", "stockActive", "clientNames", "attributes"].includes(field))));
+  assert.ok(apiProducts.every((product) => Object.keys(product).every((field) => ["id", "kind", "measure", "heightCm", "requiresTreatment", "stockName", "code", "stockActive", "commercialActive", "clientNames", "attributes"].includes(field))));
 });
 
 test("muestra proveedores por tipo y abastecimiento", async () => {
