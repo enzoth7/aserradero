@@ -1,5 +1,6 @@
 import { createUser, getUsers } from "../../auth/users";
 import { accountActor, fail, visibleUser } from "./access";
+import { cleanPermissions } from "../../permissions";
 
 export async function GET() {
   const actor = accountActor();
@@ -18,6 +19,7 @@ export async function POST(request: Request) {
       password: typeof body.newPassword === "string" ? body.newPassword : "",
       scope: body.scope === "read" ? "read" : "write",
       canViewLogs: body.canViewLogs === true,
+      permissions: cleanPermissions(body.permissions),
     });
     return Response.json({ user: visibleUser(user) }, { status: 201, headers: { "Cache-Control": "no-store" } });
   } catch (error) { return fail(error instanceof Error ? error.message : "No se pudo crear el usuario.", 400); }

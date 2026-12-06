@@ -1,10 +1,12 @@
 /** Usuarios del sistema (tabla app_users). Las contraseñas se guardan como huella scrypt y las genera `npm run user:password`. */
 import { createHash, randomBytes, scrypt, scryptSync, timingSafeEqual } from "node:crypto";
 import { supabaseServerRequest } from "../lib/supabase";
+import { cleanPermissions, scopeFor, type Permissions } from "../permissions";
 
 export type Scope = "write" | "read";
-export type User = { id: string; name: string; scope: Scope; canViewLogs: boolean; passwordHash: string | null; active: boolean };
-type DbUser = { id: string; name: string; scope: Scope; can_view_logs: boolean; password_hash: string | null; active: boolean };
+/** `permissions`: qué ve y qué edita por área. Sin valor, vale `scope` para todas. */
+export type User = { id: string; name: string; scope: Scope; canViewLogs: boolean; passwordHash: string | null; active: boolean; permissions?: Permissions };
+type DbUser = { id: string; name: string; scope: Scope; can_view_logs: boolean; password_hash: string | null; active: boolean; permissions?: unknown };
 
 const CACHE_MS = 15_000;
 let cache: { users: User[]; until: number } | null = null;
@@ -38,8 +40,9 @@ function fromMemory(): User[] {
 export async function getUsers(fresh = false): Promise<User[]> {
   if (memoryAccess()) return fromMemory();
   if (!fresh && cache && cache.until > Date.now()) return cache.users;
-  const rows = await supabaseServerRequest<DbUser[]>("/rest/v1/app_users?select=id,name,scope,can_view_logs,password_hash,active&order=name.asc");
-  const users = rows.map((row) => ({ id: row.id, name: row.name, scope: row.scope, canViewLogs: row.can_view_logs, passwordHash: row.password_hash, active: row.active }));
+  // `*` y no la lista de columnas: así sigue andando antes de aplicar la migración de permisos.
+  const rows = await supabaseServerRequest<DbUser[]>("/rest/v1/app_users?select=*&order=name.asc");
+  const users = rows.map((row) => ({ id: row.id, name: row.name, scope: row.scope, canViewLogs: row.can_view_logs, passwordHash: row.password_hash, active: row.active, permissions: cleanPermissions(row.permissions) }));
   cache = { users, until: Date.now() + CACHE_MS };
   return users;
 }
@@ -100,20 +103,24 @@ function validPassword(password: string) {
   return hashPassword(password);
 }
 
-export async function createUser(input: { name: string; password: string; scope: Scope; canViewLogs: boolean }): Promise<User> {
+const missingColumn = (error: unknown) => error instanceof Error && /permissions/.test(error.message)
+  ? new Error("Falta aplicar la migración de permisos por área (20261206120000_app_user_permissions.sql).") : error;
+
+export async function createUser(input: { name: string; password: string; scope: Scope; canViewLogs: boolean; permissions?: Permissions }): Promise<User> {
   const users = await getUsers(true);
   const name = validName(input.name, users);
   const base = userKey(name).replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "") || "usuario";
   let id = base;
   for (let suffix = 2; users.some((user) => user.id === id); suffix += 1) id = `${base}-${suffix}`;
-  const user: User = { id, name, scope: input.canViewLogs ? "write" : input.scope, canViewLogs: input.canViewLogs, passwordHash: validPassword(input.password), active: true };
+  const permissions = input.canViewLogs ? undefined : input.permissions;
+  const user: User = { id, name, scope: input.canViewLogs ? "write" : permissions ? scopeFor(permissions) : input.scope, canViewLogs: input.canViewLogs, passwordHash: validPassword(input.password), active: true, permissions };
   if (memoryAccess()) { memoryEdits.users.set(id, user); return user; }
-  await supabaseServerRequest<unknown>("/rest/v1/app_users", { method: "POST", prefer: "return=minimal", body: JSON.stringify({ id, name, scope: user.scope, can_view_logs: user.canViewLogs, password_hash: user.passwordHash, active: true }) });
+  await supabaseServerRequest<unknown>("/rest/v1/app_users", { method: "POST", prefer: "return=minimal", body: JSON.stringify({ id, name, scope: user.scope, can_view_logs: user.canViewLogs, password_hash: user.passwordHash, active: true, ...(permissions ? { permissions } : {}) }) }).catch((error: unknown) => { throw missingColumn(error); });
   cache = null;
   return user;
 }
 
-export async function updateUser(id: string, changes: { name?: string; password?: string; active?: boolean; canViewLogs?: boolean; scope?: Scope }): Promise<User | null> {
+export async function updateUser(id: string, changes: { name?: string; password?: string; active?: boolean; canViewLogs?: boolean; scope?: Scope; permissions?: Permissions | null }): Promise<User | null> {
   const users = await getUsers(true);
   const current = users.find((user) => user.id === id);
   if (!current) return null;
@@ -124,12 +131,14 @@ export async function updateUser(id: string, changes: { name?: string; password?
     active: changes.active ?? current.active,
     canViewLogs: changes.canViewLogs ?? current.canViewLogs,
     scope: changes.scope ?? current.scope,
+    permissions: changes.permissions === undefined ? current.permissions : changes.permissions ?? undefined,
   };
+  if (changes.permissions) next.scope = scopeFor(changes.permissions);
   if (next.canViewLogs) next.scope = "write";
   // Siempre queda al menos un administrador que pueda entrar.
   if (!users.some((user) => { const item = user.id === id ? next : user; return item.active && item.canViewLogs && item.passwordHash; })) throw new Error("Tiene que quedar al menos un administrador habilitado.");
   if (memoryAccess()) { memoryEdits.users.set(id, next); return next; }
-  await supabaseServerRequest<unknown>(`/rest/v1/app_users?id=eq.${encodeURIComponent(id)}`, { method: "PATCH", prefer: "return=minimal", body: JSON.stringify({ name: next.name, scope: next.scope, can_view_logs: next.canViewLogs, password_hash: next.passwordHash, active: next.active, updated_at: new Date().toISOString() }) });
+  await supabaseServerRequest<unknown>(`/rest/v1/app_users?id=eq.${encodeURIComponent(id)}`, { method: "PATCH", prefer: "return=minimal", body: JSON.stringify({ name: next.name, scope: next.scope, can_view_logs: next.canViewLogs, password_hash: next.passwordHash, active: next.active, updated_at: new Date().toISOString(), ...(changes.permissions !== undefined ? { permissions: changes.permissions } : {}) }) }).catch((error: unknown) => { throw missingColumn(error); });
   cache = null;
   return next;
 }

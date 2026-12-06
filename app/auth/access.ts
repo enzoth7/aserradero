@@ -5,10 +5,11 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash, timingSafeEqual } from "node:crypto";
 import { activeUser, checkPassword, memoryAccess, passwordVersion, type Scope, type User } from "./users";
+import type { Permissions } from "../permissions";
 
 export type { Scope } from "./users";
 /** `id` y `version` viajan firmados en la sesión; `version` cambia al cambiar la contraseña. */
-export type Person = { id: string; version: string; name: string; scope: Scope; shared: boolean; canViewLogs: boolean };
+export type Person = { id: string; version: string; name: string; scope: Scope; shared: boolean; canViewLogs: boolean; permissions?: Permissions };
 export type Actor = Omit<Person, "version"> & { via: "web" | "mcp" };
 
 export function same(a: string, b?: string) {
@@ -22,7 +23,7 @@ export function accessRequired() {
   return !memoryAccess() || Boolean(process.env.ACCESS_TEST_USERS?.trim());
 }
 
-const fromUser = (user: User): Person => ({ id: user.id, version: passwordVersion(user.passwordHash!), name: user.name, scope: user.scope, shared: false, canViewLogs: user.canViewLogs });
+const fromUser = (user: User): Person => ({ id: user.id, version: passwordVersion(user.passwordHash!), name: user.name, scope: user.scope, shared: false, canViewLogs: user.canViewLogs, permissions: user.permissions });
 export const sharedPerson = (scope: Scope, id = ""): Person => ({ id, version: "", name: "Equipo", scope, shared: true, canViewLogs: false });
 
 function sharedCodes(): Array<{ id: string; scope: Scope; code: string }> {
@@ -56,7 +57,7 @@ export async function personById(id: unknown, version: unknown): Promise<Person 
 }
 
 export function actorFor(person: Person, via: Actor["via"]): Actor {
-  return { id: person.id, name: person.name, scope: person.scope, shared: person.shared, canViewLogs: person.canViewLogs, via };
+  return { id: person.id, name: person.name, scope: person.scope, shared: person.shared, canViewLogs: person.canViewLogs, permissions: person.permissions, via };
 }
 
 const storage = new AsyncLocalStorage<Actor>();

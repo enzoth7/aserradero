@@ -72,7 +72,7 @@ test("usuario y contraseña abren una sesión protegida y salir la cierra", () =
   assert.deepEqual(await (await send("/api/session")).json(), { required: true, person: null });
   const response = await login(" Adrián ", PASSWORDS.adrian);
   assert.match(response.headers.get("set-cookie"), /^__Host-operaciones=.+; Path=\/; HttpOnly; SameSite=Strict; Max-Age=\d+; Secure$/);
-  assert.deepEqual((await response.json()).person, { id: "adrian", name: "Adrian", scope: "write", canViewLogs: true });
+  assert.deepEqual((await response.json()).person, { id: "adrian", name: "Adrian", scope: "write", canViewLogs: true, permissions: null });
   const cookie = response.headers.get("set-cookie").split(";")[0];
   const orders = await send("/api/orders", { headers: { cookie } });
   assert.equal(orders.status, 200);
@@ -254,7 +254,7 @@ test("un administrador crea, edita, deshabilita y habilita usuarios", () => with
   assert.ok((await (await users(jony)).json()).users.length >= 4);
   const created = await send("/api/users", jsonBody({ name: "Planta Norte", newPassword: "contraseña-planta", scope: "read" }, { cookie: jony }));
   assert.equal(created.status, 201);
-  assert.deepEqual((await created.json()).user, { id: "planta-norte", name: "Planta Norte", scope: "read", canViewLogs: false, active: true, hasPassword: true });
+  assert.deepEqual((await created.json()).user, { id: "planta-norte", name: "Planta Norte", scope: "read", canViewLogs: false, active: true, hasPassword: true, permissions: null });
   assert.equal((await send("/api/users", jsonBody({ name: "planta norte", newPassword: "contraseña-planta" }, { cookie: jony }))).status, 400);
   const planta = await cookieForPassword("planta-norte", "contraseña-planta");
   assert.equal((await send("/api/orders", { headers: { cookie: planta } })).status, 200);
@@ -275,7 +275,43 @@ test("un administrador crea, edita, deshabilita y habilita usuarios", () => with
   assert.equal((await editUser(adrian, "jony", { active: false })).status, 403);
 
   const summaries = (await logs(jony, "?usuario=jony&tipo=cambios")).entries.map((entry) => `${entry.summary}: ${entry.entityLabel}`);
-  for (const expected of ["Creó un usuario: Planta Norte", "Deshabilitó un usuario: Planta Norte", "Habilitó un usuario: Planta Norte", "Cambió una contraseña: Planta Norte", "Editó un usuario: Adrian"]) assert.ok(summaries.includes(expected), expected);
+  for (const expected of ["Creó un usuario: Planta Norte", "Deshabilitó un usuario: Planta Norte", "Habilitó un usuario: Planta Norte", "Cambió una contraseña: Planta Norte", "Cambió los permisos de un usuario: Adrian"]) assert.ok(summaries.includes(expected), expected);
+}));
+
+test("los permisos por área deciden qué puede modificar cada usuario", () => withUsers(async () => {
+  const jony = await cookieFor("jony");
+  const permissions = { pedidos: "edit", productos: "edit", produccion: "view", stock: "view", secadero: "hidden", logistica: "view" };
+  const created = await send("/api/users", jsonBody({ name: "Oficina", newPassword: "contraseña-oficina", permissions }, { cookie: jony }));
+  assert.equal(created.status, 201);
+  const user = (await created.json()).user;
+  assert.deepEqual([user.scope, user.canViewLogs, user.permissions], ["write", false, permissions]);
+  const oficina = await cookieForPassword("oficina", "contraseña-oficina");
+  assert.deepEqual((await (await send("/api/session", { headers: { cookie: oficina } })).json()).person.permissions, permissions);
+
+  // Ver sigue permitido en todas las áreas; modificar sólo donde edita.
+  assert.equal((await send("/api/orders", { headers: { cookie: oficina } })).status, 200);
+  const denied = async (path, body = {}) => {
+    const response = await send(path, jsonBody(body, { cookie: oficina }));
+    assert.equal(response.status, 403, path);
+    return (await response.json()).error;
+  };
+  assert.match(await denied("/api/stock/movements/receipts"), /no puede modificar Stock/);
+  assert.match(await denied("/api/logistics/runs"), /no puede modificar Logística/);
+  assert.match(await denied("/api/capacity/internal-production", { operation: "ht" }), /no puede modificar Secadero/);
+  assert.match(await denied("/api/capacity/internal-production", { operation: "assembly" }), /no puede modificar Producción/);
+  for (const path of ["/api/orders", "/api/products"]) assert.notEqual((await send(path, jsonBody({}, { cookie: oficina }))).status, 403, path);
+
+  // Nadie cambia sus propios permisos; un administrador sí, y vale enseguida.
+  assert.equal((await editUser(oficina, "oficina", { permissions: { ...permissions, stock: "edit" } })).status, 403);
+  assert.equal((await editUser(jony, "oficina", { permissions: { ...permissions, stock: "edit" } })).status, 200);
+  assert.notEqual((await send("/api/stock/movements/receipts", jsonBody({}, { cookie: oficina }))).status, 403);
+
+  // Sin ningún área para editar queda de solo lectura.
+  const viewOnly = Object.fromEntries(Object.keys(permissions).map((area) => [area, "view"]));
+  assert.equal((await (await editUser(jony, "oficina", { permissions: viewOnly })).json()).user.scope, "read");
+  assert.equal((await send("/api/orders", jsonBody({}, { cookie: oficina }))).status, 403);
+  const summaries = (await logs(jony, "?usuario=jony&tipo=cambios")).entries.map((entry) => `${entry.summary}: ${entry.entityLabel}`);
+  assert.ok(summaries.includes("Cambió los permisos de un usuario: Oficina"));
 }));
 
 test("el código compartido sólo sirve para el conector", async () => {

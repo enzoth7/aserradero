@@ -278,6 +278,41 @@ function TransportResultModal({ shipment, order, run, onClose, onSaved, onError 
   </ModalShell>;
 }
 
+/** Detalle de una salida que ya no se edita (pronta, cargada, en viaje, entregada o cancelada). */
+function ShipmentDetailModal({ shipment, order, run, snapshot, onClose, onOpenOrder, onConfirm }: { shipment: Shipment; order: OperationOrder; run?: LogisticsRun; snapshot: Snapshot; onClose: () => void; onOpenOrder: (id: string) => void; onConfirm?: () => void }) {
+  const vehicle = run?.vehicleId ? snapshot.vehicles.find((item) => item.id === run.vehicleId) : undefined;
+  const driver = run?.driverId ? snapshot.drivers.find((item) => String(item.id) === String(run.driverId)) : undefined;
+  const provider = shipment.transportProviderId ? snapshot.providers.find((item) => item.id === shipment.transportProviderId) : undefined;
+  const modality = run?.mode === "customer_pickup" ? "Retira cliente" : shipment.transportSource === "external" ? "Transportista" : "Flota propia";
+  const schedule = run?.plannedStartAt ? `${timeValue(run.plannedStartAt)}${run.plannedEndAt ? ` a ${timeValue(run.plannedEndAt)}` : ""}` : "Sin hora";
+  const counts = { small: 0, large: 0, unclassified: 0 };
+  for (const line of shipment.lines) {
+    const orderLine = order.lines.find((item) => item.id === line.orderLineId);
+    const product = snapshot.products.find((item) => item.id === orderLine?.productId);
+    counts[product ? classifyPallet(product, snapshot.classes[product.id]) : "unclassified"] += line.loadedQuantity ?? line.plannedQuantity;
+  }
+  const delivered = shipment.status === "delivered";
+  const tone = delivered ? "green" : shipment.status === "cancelled" ? "red" : shipment.status === "planned" ? "yellow" : "blue";
+  const fields: Array<[string, string]> = [
+    ["Fecha", shortDate(shipment.plannedDate)], ["Horario", schedule], ["Modalidad", modality],
+    [shipment.transportSource === "external" ? "Transportista" : "Vehículo", shipment.transportSource === "external" ? provider?.name ?? shipment.transportLabel ?? "Sin asignar" : vehicle?.name ?? "Sin asignar"],
+    ["Chofer", driver?.name ?? "Sin asignar"], ["Remito", shipment.remittance ?? "Sin remito"],
+  ];
+  if (run?.routeDistanceM) fields.push(["Distancia", `${number.format(Math.round(run.routeDistanceM / 1000))} km${run.routeDurationS ? ` · ${Math.floor(run.routeDurationS / 3600) ? `${Math.floor(run.routeDurationS / 3600)} h ` : ""}${Math.round(run.routeDurationS % 3600 / 60)} min` : ""}`]);
+  if (shipment.deliveredAt) fields.push(["Entregado", shortDate(shipment.deliveredAt.slice(0, 10))]);
+  return <ModalShell title={`Salida de ${order.client}`} description={shipment.deliveryAddressSnapshot ?? run?.destinationAddress} onClose={onClose} className="logistics-detail-modal">
+    <div className="logistics-detail">
+      <span className={`logistics-status ${tone}`}>{delivered ? "Se transportó" : statusLabel[shipment.status]}</span>
+      <div className="logistics-review-summary">{fields.map(([label, value]) => <div key={label}><small>{label}</small><strong>{value}</strong></div>)}</div>
+      <table className="logistics-detail-lines" data-column-filters="off"><thead><tr><th scope="col">Producto</th><th scope="col">Previsto</th><th scope="col">Cargado</th><th scope="col">Entregado</th></tr></thead><tbody>
+        {shipment.lines.map((line) => <tr key={line.id}><td>{displayProduct(line.product)}</td><td>{number.format(line.plannedQuantity)}</td><td>{line.loadedQuantity === undefined ? "—" : number.format(line.loadedQuantity)}</td><td>{delivered ? number.format(line.deliveredQuantity) : "—"}</td></tr>)}
+      </tbody><tfoot><tr><th scope="row">Total</th><td colSpan={3}>{number.format(counts.small + counts.large + counts.unclassified)} · Chicos {number.format(counts.small)} · Grandes {number.format(counts.large)}{counts.unclassified ? ` · Sin clasificar ${number.format(counts.unclassified)}` : ""}</td></tr></tfoot></table>
+      {run?.note && <p className="logistics-detail-note">{run.note}</p>}
+    </div>
+    <div className="modal-actions"><button type="button" className="secondary-button" onClick={() => { onClose(); onOpenOrder(order.id); }}>Ver pedido</button>{onConfirm ? <button type="button" className="primary-button" onClick={onConfirm}>Confirmar transporte</button> : <button type="button" className="primary-button" onClick={onClose}>Cerrar</button>}</div>
+  </ModalShell>;
+}
+
 function RealTransportView({ snapshot, reload, onOpenOrder, onChanged }: { snapshot: Snapshot; reload: () => Promise<void>; onOpenOrder: (id: string) => void; onChanged?: (id: string) => Promise<void> }) {
   const [selected, setSelected] = useState<{ order: OperationOrder; shipment: Shipment; run?: LogisticsRun } | null>(null);
   const [error, setError] = useState("");
@@ -299,6 +334,12 @@ function RealTransportView({ snapshot, reload, onOpenOrder, onChanged }: { snaps
 function CalendarView({ snapshot, reload, onOpenOrder, onChanged }: { snapshot: Snapshot; reload: () => Promise<void>; onOpenOrder: (id: string) => void; onChanged?: (id: string) => Promise<void> }) {
   const [anchor, setAnchor] = useState(dateKey());
   const [queueSelection, setQueueSelection] = useState<{ order: OperationOrder; shipmentId: string } | null>(null);
+  const [detail, setDetail] = useState<{ order: OperationOrder; shipment: Shipment; run?: LogisticsRun; confirming?: boolean } | null>(null);
+  // Solo una salida planificada se edita; las demás abren su detalle con los datos cargados.
+  const openShipment = (order: OperationOrder, shipment: Shipment, run?: LogisticsRun) => {
+    if (shipment.status === "planned" && (!run || run.status === "planned")) setQueueSelection({ order, shipmentId: String(shipment.id) });
+    else setDetail({ order, shipment, run });
+  };
   const orderFromUrl = new URLSearchParams(window.location.search).get("pedido");
   const [calendarOrder, setCalendarOrder] = useState<OperationOrder | null>(() => snapshot.orders.find((order) => order.id === orderFromUrl) ?? null);
   const lastUrlOrderId = useRef(orderFromUrl);
@@ -394,7 +435,7 @@ function CalendarView({ snapshot, reload, onOpenOrder, onChanged }: { snapshot: 
     const shipment = snapshot.orders.flatMap((order) => order.shipments ?? []).find((item) => String(item.id) === String(run.shipmentId));
     const order = snapshot.orders.find((item) => item.id === run.orderId);
     const canMove = run.status === "planned" && (!shipment || ["planned", "ready"].includes(shipment.status));
-    const openCard = () => { if (moving || dragging) return; if (order && shipment) setQueueSelection({ order, shipmentId: String(shipment.id) }); else setReschedule({ run, shipment, date: run.plannedDate }); };
+    const openCard = () => { if (moving || dragging) return; if (order && shipment) openShipment(order, shipment, run); else setReschedule({ run, shipment, date: run.plannedDate }); };
     return <div key={id} role="button" tabIndex={0} aria-label={`Abrir salida de ${titleForRun(run, snapshot)}`} onClick={openCard} onKeyDown={(event) => { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); openCard(); } }} draggable={canMove && !moving} onDragStart={(event) => { event.dataTransfer.effectAllowed = "move"; event.dataTransfer.setData("text/plain", dragKey); setDragging(dragKey); setDraggingLane(laneId); }} onDragEnd={() => { if (!moving) { setDragging(""); setDraggingLane(""); setDropDay(""); } }} className={`logistics-calendar-card ${run.status === "completed" || shipment?.status === "delivered" ? "is-delivered" : ""} ${dragging === dragKey ? "is-dragging" : ""}`}>
       <strong>{titleForRun(run, snapshot)}</strong>
       <small>{timeValue(run.plannedStartAt) || "Sin hora"}{run.plannedEndAt ? ` a ${timeValue(run.plannedEndAt)}` : ""}</small>
@@ -404,7 +445,7 @@ function CalendarView({ snapshot, reload, onOpenOrder, onChanged }: { snapshot: 
       {run.mode === "supplier_pickup" && run.status === "planned" && <div className="logistics-card-footer"><button type="button" className="text-button" onClick={async (event) => { event.stopPropagation(); await api("/api/logistics/runs", "PATCH", { ...run, status: "completed" }); await reload(); }}>Marcar retiro realizado</button></div>}
     </div>;
   };
-  const renderLegacy = ({ shipment, order }: { shipment: Shipment; order: OperationOrder }, laneId: string) => { const dragKey = `shipment:${shipment.id}`; const openCard = () => { if (!moving && !dragging) setQueueSelection({ order, shipmentId: String(shipment.id) }); }; return <div key={shipment.id} role="button" tabIndex={0} aria-label={`Abrir salida de ${order.client}`} onClick={openCard} onKeyDown={(event) => { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); openCard(); } }} draggable={["planned", "ready"].includes(shipment.status) && !moving} onDragStart={(event) => { event.dataTransfer.effectAllowed = "move"; event.dataTransfer.setData("text/plain", dragKey); setDragging(dragKey); setDraggingLane(laneId); }} onDragEnd={() => { if (!moving) { setDragging(""); setDraggingLane(""); setDropDay(""); } }} className={`logistics-calendar-card logistics-legacy-card ${dragging === dragKey ? "is-dragging" : ""}`}><strong>{order.client}</strong><ShipmentLoad shipment={shipment} order={order} snapshot={snapshot} /><small>{statusLabel[shipment.status]}, viaje histórico</small><span className="logistics-route-status no_data">Transporte tercero</span></div>; };
+  const renderLegacy = ({ shipment, order }: { shipment: Shipment; order: OperationOrder }, laneId: string) => { const dragKey = `shipment:${shipment.id}`; const openCard = () => { if (!moving && !dragging) openShipment(order, shipment); }; return <div key={shipment.id} role="button" tabIndex={0} aria-label={`Abrir salida de ${order.client}`} onClick={openCard} onKeyDown={(event) => { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); openCard(); } }} draggable={["planned", "ready"].includes(shipment.status) && !moving} onDragStart={(event) => { event.dataTransfer.effectAllowed = "move"; event.dataTransfer.setData("text/plain", dragKey); setDragging(dragKey); setDraggingLane(laneId); }} onDragEnd={() => { if (!moving) { setDragging(""); setDraggingLane(""); setDropDay(""); } }} className={`logistics-calendar-card logistics-legacy-card ${dragging === dragKey ? "is-dragging" : ""}`}><strong>{order.client}</strong><ShipmentLoad shipment={shipment} order={order} snapshot={snapshot} /><small>{statusLabel[shipment.status]}, viaje histórico</small><span className="logistics-route-status no_data">Transporte tercero</span></div>; };
   return <><section className="module-surface phase-queue logistics-transport-queue" aria-labelledby="transport-queue-title"><header className="phase-header"><h2 id="transport-queue-title">Transporte a planificar</h2>{pendingTransport.length > 0 && <span className="count-pill warning">{pendingTransport.length} {pendingTransport.length === 1 ? "pedido" : "pedidos"}</span>}</header>
     {pendingTransport.length > 0 ? <div className="queue-list logistics-queue-table" role="table" aria-label="Pedidos con transporte a planificar">
       <div className="logistics-queue-head" role="row"><div role="columnheader">Cliente</div><div role="columnheader">Listo para enviar</div><div role="columnheader">Total</div><div role="columnheader">Entrega</div><div role="columnheader" aria-label="Acciones" /></div>
@@ -417,6 +458,8 @@ function CalendarView({ snapshot, reload, onOpenOrder, onChanged }: { snapshot: 
       <tbody>{lanes.map((lane) => <tr key={lane.id}><th scope="row"><strong>{lane.name}</strong><small>{lane.kind}</small></th>{boardDays.map((day) => { const runs = runsForLane(lane.id, day).sort((a, b) => (a.plannedStartAt ?? "").localeCompare(b.plannedStartAt ?? "")); const older = legacyForLane(lane.id, day); return <td key={day} data-day={day} data-column-label={`${new Intl.DateTimeFormat("es-UY", { weekday: "long" }).format(new Date(`${day}T12:00:00`))} ${day.slice(-2)}`} className={`${day === dateKey() ? "today" : ""} ${dropDay === day && draggingLane === lane.id ? "board-drop-target" : ""}`} onDragOver={(event) => { if (!dragging || draggingLane !== lane.id || draggedDay === day || moving) return; event.preventDefault(); event.dataTransfer.dropEffect = "move"; if (dropDay !== day) setDropDay(day); }} onDragLeave={() => { if (dropDay === day) setDropDay(""); }} onDrop={(event) => { event.preventDefault(); if (draggingLane === lane.id) dropOnDay(day, event.dataTransfer.getData("text/plain")); }}><div className="logistics-board-cell">{runs.map((run) => renderRun(run, lane.id))}{older.map((item) => renderLegacy(item, lane.id))}{dropDay === day && draggingLane === lane.id && dragging && <div className="logistics-drop-preview" aria-hidden="true"><strong>{draggedRun ? titleForRun(draggedRun, snapshot) : draggedLegacy?.order.client}</strong><small>{draggedRun ? timeValue(draggedRun.plannedStartAt) || "Sin hora" : "Viaje planificado"}</small>{draggedRun && tripWarnings(draggedRun, snapshot.runs, snapshot.settings).map((warning) => <small key={warning}>{warning}</small>)}</div>}</div></td>; })}</tr>)}</tbody>
       <tfoot><tr><th scope="row">Total de salidas</th>{boardDays.map((day) => <td key={day} data-day={day} data-column-label={`${shortDate(day)}`}><strong>{countForDay(day)}</strong></td>)}</tr></tfoot></table></div>{error && <p className="form-error" role="alert">{error}</p>}
     {calendarOrder && <PlanModal key={calendarOrder.id} order={calendarOrder} snapshot={snapshot} initialShipmentId="new" initialDate={anchor} onClose={closeCalendarOrder} onSaved={async () => { await reload(); await onChanged?.(calendarOrder.id); }} onError={setError} />}
+    {detail && !detail.confirming && <ShipmentDetailModal shipment={detail.shipment} order={detail.order} run={detail.run} snapshot={snapshot} onClose={() => setDetail(null)} onOpenOrder={onOpenOrder} onConfirm={["ready", "loaded", "dispatched"].includes(detail.shipment.status) ? () => setDetail({ ...detail, confirming: true }) : undefined} />}
+    {detail?.confirming && <TransportResultModal shipment={detail.shipment} order={detail.order} run={detail.run} onClose={() => setDetail(null)} onSaved={async () => { await reload(); await onChanged?.(detail.order.id); }} onError={setError} />}
     {queueSelection && <PlanModal key={queueSelection.shipmentId} order={queueSelection.order} snapshot={snapshot} initialShipmentId={queueSelection.shipmentId} onClose={() => setQueueSelection(null)} onSaved={async () => { await reload(); await onChanged?.(queueSelection.order.id); }} onError={setError} />}
     {reschedule && <ModalShell title="Reprogramar salida" description="Conserva el horario y registra el motivo." onClose={() => setReschedule(null)}><form className="logistics-form" onSubmit={saveReschedule}><label>Nuevo día<input type="date" value={reschedule.date} onChange={(event) => setReschedule({ ...reschedule, date: event.target.value })} /></label><label>Motivo<input value={reason} onChange={(event) => setReason(event.target.value)} required /></label>{error && <p className="form-error">{error}</p>}<div className="modal-actions"><button type="button" className="secondary-button" onClick={() => setReschedule(null)}>Cancelar</button><button type="submit" className="primary-button">Guardar</button></div></form></ModalShell>}
   </section>

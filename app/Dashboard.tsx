@@ -27,6 +27,8 @@ import ProductionPlanningView, { PlanProductionWizard, productionRangeLabel } fr
 import { DryingPlanModal, SecaderoPlanView, orderNeedsDrying } from "./components/PhaseViews";
 import { DryingRulesView } from "./components/DryingCalendar";
 import { findArea } from "./navigation";
+import { useSession } from "./components/SessionGate";
+import { levelFor, pageArea } from "./permissions";
 import { useNavigate } from "./navigation-client";
 import { LOGO_LEVEL, MEASURE_LEVEL, TREATMENT_LEVEL, defaultProductLevels, hasClassification, kindNames, levelValue, productHeatTreatmentLabel, type ProductLevel } from "./classification";
 import { classifyPallet, type PalletClass } from "./logistics";
@@ -1374,6 +1376,8 @@ const requiredData: Record<DashboardSection, SharedDataKey[]> = {
 export default function Dashboard({ initialData, initialSection = "inicio", initialClientId, initialProductionView = "planning", initialProductionDate, initialRulesClientId, initialRulesProductIds, initialRulesDate, initialStockView = "inventory", initialStockProductId, initialLogisticsView = "transport", initialSecaderoView = "plan" }: { initialData?: DashboardInitialData; initialSection?: DashboardSection; initialClientId?: string; initialProductionView?: ProductionWorkspaceView; initialProductionDate?: string; initialRulesClientId?: string; initialRulesProductIds?: string[]; initialRulesDate?: string; initialStockView?: StockWorkspaceView; initialStockProductId?: string; initialLogisticsView?: LogisticsWorkspaceView; initialSecaderoView?: SecaderoWorkspaceView }) {
   const navigate = useNavigate();
   const section = initialSection;
+  const { person } = useSession();
+  const canCreateOrders = levelFor(person, "pedidos") === "edit";
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
   const [query, setQuery] = useState("");
   const [orderKpiFilter, setOrderKpiFilter] = useState<"planned" | "produced" | "ht" | "shipped" | "">("");
@@ -1785,6 +1789,7 @@ export default function Dashboard({ initialData, initialSection = "inicio", init
   };
   const activeHref = activeHrefFor(section, initialProductionView, initialLogisticsView, initialSecaderoView, initialStockView);
   const area = findArea(activeHref);
+  const areaLevel = pageArea(area.id) ? levelFor(person, area.id) : "edit";
   const page = area.pages.find((item) => item.href === activeHref);
   const pageTitle = page?.label ?? sectionCopy[section];
   const pendingData = requiredData[section].filter((key) => !loaded[key]);
@@ -1800,9 +1805,11 @@ export default function Dashboard({ initialData, initialSection = "inicio", init
 
       <div className="workspace">
         <MobileNavigationButton open={mobileNavOpen} onClick={() => setMobileNavOpen((current) => !current)} />
-        <main id="main-content" className={`dashboard-main section-${section}`} tabIndex={-1}>
+        <main id="main-content" className={`dashboard-main section-${section}`} data-readonly={areaLevel === "view" ? "true" : undefined} tabIndex={-1}>
         {section !== "inicio" && <div className="workspace-title"><h1 className="sr-only">{section === "calendario" ? "Calendario" : area.name}</h1></div>}
-        {dataError ? <div className="empty-state" role="alert"><strong>No se pudieron cargar los datos de esta sección.</strong><button type="button" onClick={loadSharedData}>Reintentar</button></div>
+        {areaLevel === "view" && <p className="readonly-notice" role="status"><strong>Solo lectura.</strong> Podés ver {area.name}, pero no modificar. Para editar, pedíselo a un administrador.</p>}
+        {areaLevel === "hidden" ? <div className="empty-state" role="alert"><strong>No tenés acceso a {area.name}.</strong><span>Pedíselo a un administrador.</span></div>
+        : dataError ? <div className="empty-state" role="alert"><strong>No se pudieron cargar los datos de esta sección.</strong><button type="button" onClick={loadSharedData}>Reintentar</button></div>
         : pendingData.length ? <LoadingState label={`Cargando ${pageTitle.toLocaleLowerCase("es")}…`} />
         : <Suspense fallback={<LoadingState label={`Abriendo ${pageTitle.toLocaleLowerCase("es")}…`} />}>
 
@@ -1815,7 +1822,7 @@ export default function Dashboard({ initialData, initialSection = "inicio", init
           </section>
         )}
 
-        {section === "inicio" ? <OperationHome orders={orderRows} treatmentProductIds={productsRequiringTreatment} onOpenOrder={openOrder} onNewOrder={() => { setAddOrderDate(undefined); setShowAddOrder(true); }} />
+        {section === "inicio" ? <OperationHome orders={orderRows} treatmentProductIds={productsRequiringTreatment} onOpenOrder={openOrder} onNewOrder={canCreateOrders ? () => { setAddOrderDate(undefined); setShowAddOrder(true); } : undefined} />
         : (section === "pedidos" || section === "historial") ? <div className={`operations-layout ${selectedOrder ? "detail-open" : ""}`}>
           <section className="orders-surface" aria-labelledby="orders-title">
             <div className="orders-toolbar">

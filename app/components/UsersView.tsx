@@ -2,8 +2,9 @@ import { KeyRound, Pencil, Plus } from "lucide-react";
 import { useEffect, useState, type FormEvent } from "react";
 import { useSession } from "./SessionGate";
 import { AsyncButton, ConfirmDialog, FieldError, LoadingState, ModalShell } from "./ui";
+import { accessSummary, fullPermissions, levelLabels, permissionAreas, type AreaLevel, type PermissionArea, type Permissions } from "../permissions";
 
-type Account = { id: string; name: string; scope: "write" | "read"; canViewLogs: boolean; active: boolean; hasPassword: boolean };
+type Account = { id: string; name: string; scope: "write" | "read"; canViewLogs: boolean; active: boolean; hasPassword: boolean; permissions?: Permissions | null };
 const MIN_PASSWORD = 8;
 
 async function send(path: string, method: "POST" | "PATCH", body: Record<string, unknown>) {
@@ -14,7 +15,7 @@ async function send(path: string, method: "POST" | "PATCH", body: Record<string,
 }
 const patch = (id: string, body: Record<string, unknown>) => send(`/api/users/${encodeURIComponent(id)}`, "PATCH", body);
 const message = (caught: unknown) => caught instanceof Error ? caught.message : "No se pudo guardar.";
-const accessLabel = (account: Account) => account.canViewLogs ? "Administrador" : account.scope === "read" ? "Solo lectura" : "Operación";
+const accessLabel = (account: Account) => accessSummary(account);
 
 function passwordProblem(password: string, repeated: string) {
   if (password.length < MIN_PASSWORD) return `La contraseña necesita al menos ${MIN_PASSWORD} caracteres.`;
@@ -79,21 +80,43 @@ function OwnAccount({ account, onSaved }: { account: Account; onSaved: (account:
   </section>;
 }
 
-function AccessFields({ account }: { account?: Account }) {
-  return <>
-    <label htmlFor="user-access">Acceso<select id="user-access" name="access" defaultValue={account?.canViewLogs ? "admin" : account?.scope === "read" ? "read" : "write"}>
-      <option value="write">Operación: ve y modifica todo</option>
-      <option value="read">Solo lectura: ve todo sin modificar</option>
-      <option value="admin">Administrador: además ve Logs y maneja usuarios</option>
-    </select></label>
-  </>;
+type Access = { admin: boolean; levels: Record<PermissionArea, AreaLevel> };
+const levelOrder: AreaLevel[] = ["hidden", "view", "edit"];
+/** Un usuario nuevo ve todo y no edita nada hasta que se le habilite. */
+const initialAccess = (account?: Account): Access => ({
+  admin: Boolean(account?.canViewLogs),
+  levels: account ? fullPermissions(account) : Object.fromEntries(permissionAreas.map((area) => [area.id, "view"])) as Record<PermissionArea, AreaLevel>,
+});
+const accessBody = (access: Access) => access.admin ? { canViewLogs: true, permissions: null } : { canViewLogs: false, permissions: access.levels };
+
+/** Qué ve y qué edita en cada área. Un administrador edita todo, ve Logs y maneja usuarios. */
+function AccessFields({ access, onChange }: { access: Access; onChange: (access: Access) => void }) {
+  const setAll = (level: AreaLevel) => onChange({ ...access, levels: Object.fromEntries(permissionAreas.map((area) => [area.id, level])) as Record<PermissionArea, AreaLevel> });
+  return <fieldset className="access-fields">
+    <legend>Acceso</legend>
+    <div className="access-kind" role="radiogroup" aria-label="Tipo de acceso">
+      <button type="button" role="radio" aria-checked={!access.admin} className={!access.admin ? "selected" : ""} onClick={() => onChange({ ...access, admin: false })}><strong>Por área</strong><small>Elegís qué ve y qué edita</small></button>
+      <button type="button" role="radio" aria-checked={access.admin} className={access.admin ? "selected" : ""} onClick={() => onChange({ ...access, admin: true })}><strong>Administrador</strong><small>Edita todo, ve Logs y maneja usuarios</small></button>
+    </div>
+    {!access.admin && <>
+      <div className="access-presets"><span>Todas las áreas:</span><button type="button" className="text-button" onClick={() => setAll("view")}>Solo ver</button><button type="button" className="text-button" onClick={() => setAll("edit")}>Editar</button></div>
+      <table className="access-matrix" data-column-filters="off">
+        <thead><tr><th scope="col">Área</th>{levelOrder.map((level) => <th scope="col" key={level}>{levelLabels[level]}</th>)}</tr></thead>
+        <tbody>{permissionAreas.map((area) => <tr key={area.id}>
+          <th scope="row"><strong>{area.name}</strong><small>{area.detail}</small></th>
+          {levelOrder.map((level) => <td key={level}><label className={`access-option level-${level}`}><input type="radio" name={`access-${area.id}`} value={level} checked={access.levels[area.id] === level} onChange={() => onChange({ ...access, levels: { ...access.levels, [area.id]: level } })} /><span className="sr-only">{area.name}: {levelLabels[level]}</span></label></td>)}
+        </tr>)}</tbody>
+      </table>
+      <p className="access-hint">Oculta: la pestaña no aparece. Ver: la consulta sin modificar. Editar: además carga y cambia datos. Inicio y Calendario los ven todos.</p>
+    </>}
+  </fieldset>;
 }
-const accessBody = (value: unknown) => ({ canViewLogs: value === "admin", scope: value === "read" ? "read" : "write" });
 
 function AccountModal({ account, own, onClose, onSaved }: { account?: Account; own: boolean; onClose: () => void; onSaved: (account: Account, text: string) => void }) {
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
   const [dirty, setDirty] = useState(false);
+  const [access, setAccess] = useState(() => initialAccess(account));
   const submit = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     const data = new FormData(event.currentTarget);
@@ -102,7 +125,7 @@ function AccountModal({ account, own, onClose, onSaved }: { account?: Account; o
     if (problem) { setError(problem); return; }
     setSaving(true); setError("");
     try {
-      const body = { name: data.get("name"), ...(own ? {} : accessBody(data.get("access"))) };
+      const body = { name: data.get("name"), ...(own ? {} : accessBody(access)) };
       const saved = account ? await patch(account.id, body) : await send("/api/users", "POST", { ...body, newPassword: next });
       onSaved(saved, account ? "Usuario actualizado." : `Usuario creado. Ingresa como «${saved.id}».`);
     } catch (caught) { setError(message(caught)); setSaving(false); }
@@ -110,7 +133,7 @@ function AccountModal({ account, own, onClose, onSaved }: { account?: Account; o
   return <ModalShell title={account ? "Editar usuario" : "Nuevo usuario"} description={account ? `Ingresa como «${account.id}»` : undefined} className="account-modal" onClose={onClose} dirty={dirty && !saving}>
     <form className="account-form" onSubmit={(event) => void submit(event)} onChange={() => setDirty(true)}>
       <label htmlFor="user-name">Nombre<input id="user-name" name="name" defaultValue={account?.name} required maxLength={60} autoComplete="off" /></label>
-      {!own && <AccessFields account={account} />}
+      {!own && <AccessFields access={access} onChange={(next) => { setAccess(next); setDirty(true); }} />}
       {!account && <NewPasswordFields prefix="user" />}
       <FieldError id="user-error">{error}</FieldError>
       <div className="modal-actions"><button type="button" className="secondary-button" onClick={onClose}>Cancelar</button><AsyncButton type="submit" className="primary-button" loading={saving}>{account ? "Guardar cambios" : "Crear usuario"}</AsyncButton></div>

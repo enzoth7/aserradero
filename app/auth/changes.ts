@@ -49,7 +49,7 @@ const rules: Rule[] = [
   rule("PATCH", "providers/:id", "Editó el proveedor", "provider"),
   rule("DELETE", "providers/:id", "Eliminó el proveedor", "provider"),
   rule("POST", "users", "Creó un usuario", "user"),
-  rule("PATCH", "users/:id", (body) => body.newPassword !== undefined ? "Cambió una contraseña" : body.active === false ? "Deshabilitó un usuario" : body.active === true ? "Habilitó un usuario" : "Editó un usuario", "user"),
+  rule("PATCH", "users/:id", (body) => body.newPassword !== undefined ? "Cambió una contraseña" : body.active === false ? "Deshabilitó un usuario" : body.active === true ? "Habilitó un usuario" : body.permissions !== undefined || body.canViewLogs !== undefined ? "Cambió los permisos de un usuario" : "Editó un usuario", "user"),
   rule("POST", "stock/movements/receipts", "Registró una entrada de stock"),
   rule("POST", "stock/movements/adjustments", "Ajustó el stock"),
   rule("POST", "stock/movements/:id/reverse", "Revirtió un movimiento de stock"),

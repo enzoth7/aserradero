@@ -1,7 +1,8 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useState, type FormEvent, type ReactNode } from "react";
 import { AsyncButton, FieldError } from "./ui";
+import type { Permissions } from "../permissions";
 
-export type SessionPerson = { id: string; name: string; scope: "write" | "read"; canViewLogs: boolean };
+export type SessionPerson = { id: string; name: string; scope: "write" | "read"; canViewLogs: boolean; permissions?: Permissions | null };
 type SessionState = { status: "loading" | "open" | "login" | "error"; person: SessionPerson | null };
 const SessionContext = createContext<{ person: SessionPerson | null; signOut: () => Promise<void>; refresh: () => Promise<void> }>({ person: null, signOut: async () => undefined, refresh: async () => undefined });
 

@@ -7472,3 +7472,44 @@ body { overflow-x: clip; }
 .stock-picker-result > div.added > span:nth-child(2) small:first-child { color: #205b39; }
 .stock-picker-result .primary-button { min-height: 40px; padding: 0 16px; }
 @media (max-width: 560px) { .stock-picker-result > div { grid-template-columns: 40px minmax(0, 1fr); } .stock-picker-result .primary-button { grid-column: 1 / -1; } }
+
+/* Detalle de una salida ya pronta, en viaje o entregada. */
+.logistics-detail { display: grid; gap: 14px; }
+.logistics-detail > .logistics-status { justify-self: start; }
+.logistics-detail .logistics-review-summary { grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); }
+.logistics-detail-lines { width: 100%; border-collapse: collapse; font-size: 13px; }
+.logistics-detail-lines th, .logistics-detail-lines td { padding: 8px 10px; border-bottom: 1px solid var(--line); text-align: right; font-variant-numeric: tabular-nums; }
+.logistics-detail-lines th:first-child, .logistics-detail-lines td:first-child { text-align: left; }
+.logistics-detail-lines thead th { color: var(--muted); font-size: 12px; font-weight: 500; }
+.logistics-detail-lines tfoot th, .logistics-detail-lines tfoot td { border-bottom: 0; font-weight: 600; }
+.logistics-detail-note { margin: 0; color: var(--muted); font-size: 12.5px; }
+
+/* Área que el usuario puede ver pero no modificar. */
+.readonly-notice { margin: 0 0 12px; padding: 10px 14px; border: 1px solid #e7d3a1; border-radius: var(--radius); background: #fff8e1; color: #6b4e00; font-size: 13px; }
+.readonly-notice strong { font-weight: 650; }
+
+/* Permisos por área en Usuarios. */
+.account-modal:has(.access-fields) { width: min(640px, calc(100vw - 32px)); }
+.access-fields { display: grid; gap: 12px; margin: 0; padding: 0; border: 0; }
+.access-fields legend { margin-bottom: 6px; font-size: 13px; font-weight: 600; }
+.access-kind { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+.access-kind button { display: grid; gap: 2px; padding: 10px 12px; border: 1px solid var(--line-strong); border-radius: var(--radius); background: var(--surface); text-align: left; cursor: pointer; }
+.access-kind button small { color: var(--muted); font-size: 11.5px; }
+.access-kind button.selected { border-color: var(--ink); box-shadow: inset 0 0 0 1px var(--ink); }
+.access-presets { display: flex; align-items: center; gap: 10px; color: var(--muted); font-size: 12.5px; }
+.access-matrix { width: 100%; border-collapse: collapse; font-size: 13px; }
+.access-matrix th, .access-matrix td { padding: 8px 6px; border-bottom: 1px solid var(--line); }
+.access-matrix thead th { color: var(--muted); font-size: 12px; font-weight: 500; text-align: center; }
+.access-matrix thead th:first-child { text-align: left; }
+.access-matrix tbody th { text-align: left; font-weight: 400; }
+.access-matrix tbody th strong { display: block; font-weight: 600; }
+.access-matrix tbody th small { color: var(--muted); font-size: 11.5px; }
+.access-matrix td { width: 72px; text-align: center; }
+.access-option { display: inline-grid; place-items: center; width: 34px; height: 34px; border-radius: 999px; cursor: pointer; }
+.access-option input { width: 18px; height: 18px; margin: 0; cursor: pointer; }
+.access-option.level-edit input { accent-color: #26734c; }
+.access-option.level-view input { accent-color: #2b5f8a; }
+.access-option.level-hidden input { accent-color: #8a8f96; }
+.access-hint { margin: 0; color: var(--muted); font-size: 12px; }
+/* En un área de solo lectura no se ofrecen los botones para crear o cargar (el servidor igual los rechaza). */
+.dashboard-main[data-readonly="true"] .primary-button:not(.modal-shell .primary-button) { display: none !important; }

@@ -47,7 +47,7 @@ function HomeMetric({ label, value, tone, href }: { label: string; value: number
   </AppLink>;
 }
 
-export default function OperationHome({ orders, treatmentProductIds, onOpenOrder, onNewOrder }: { orders: OperationOrder[]; treatmentProductIds: Set<string>; onOpenOrder: (id: string) => void; onNewOrder: () => void }) {
+export default function OperationHome({ orders, treatmentProductIds, onOpenOrder, onNewOrder }: { orders: OperationOrder[]; treatmentProductIds: Set<string>; onOpenOrder: (id: string) => void; onNewOrder?: () => void }) {
   const [stock, setStock] = useState<StockState>({ status: "loading", rows: [] });
   const [today, setToday] = useState(() => dateKeyInUruguay(new Date()));
   useEffect(() => {
@@ -114,7 +114,7 @@ export default function OperationHome({ orders, treatmentProductIds, onOpenOrder
   return <div className="home-page">
     <header className="home-heading">
       <h1 className="sr-only">Resumen operativo</h1>
-      <button type="button" className="primary-button" onClick={onNewOrder}>Nuevo pedido</button>
+      {onNewOrder && <button type="button" className="primary-button" onClick={onNewOrder}>Nuevo pedido</button>}
     </header>
 
     <section className="home-metrics" aria-label="Indicadores operativos">

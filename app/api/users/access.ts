@@ -10,4 +10,4 @@ export function accountActor() {
 }
 
 /** Lo que sale del servidor: jamás la huella de la contraseña. */
-export const visibleUser = ({ id, name, scope, canViewLogs, active, passwordHash }: User) => ({ id, name, scope, canViewLogs, active, hasPassword: Boolean(passwordHash) });
+export const visibleUser = ({ id, name, scope, canViewLogs, active, passwordHash, permissions }: User) => ({ id, name, scope, canViewLogs, active, hasPassword: Boolean(passwordHash), permissions: permissions ?? null });

@@ -4,6 +4,7 @@ import { Boxes, ClipboardList, Factory, Flame, House, LogOut, Menu, Package, Plu
 import { findArea, navigationAreas, type NavigationIcon } from "../navigation";
 import { AppLink } from "../navigation-client";
 import { useSession } from "./SessionGate";
+import { levelFor, pageArea } from "../permissions";
 
 const icons: Record<NavigationIcon, LucideIcon> = {
   home: House, orders: ClipboardList, products: Package,
@@ -19,6 +20,7 @@ export default function AppNavigation({ activeHref, open, onClose, onNewOrder }:
   const { person, signOut } = useSession();
   const areas = navigationAreas
     .filter((item) => !item.needsUser || person)
+    .filter((item) => !pageArea(item.id) || levelFor(person, item.id) !== "hidden")
     .map((item) => ({ ...item, pages: item.pages.filter((page) => !page.adminOnly || person?.canViewLogs) }));
   const pages = areas.find((item) => item.id === area.id)?.pages ?? [];
 
@@ -43,7 +45,7 @@ export default function AppNavigation({ activeHref, open, onClose, onNewOrder }:
           })}
         </nav>
         <div className="control-primary-footer">
-          <button type="button" className="control-new-order" aria-label="Nuevo pedido" title="Nuevo pedido" onClick={() => { onNewOrder(); onClose(); }}><Plus size={19} aria-hidden="true" /><span>Nuevo pedido</span></button>
+          {levelFor(person, "pedidos") === "edit" && <button type="button" className="control-new-order" aria-label="Nuevo pedido" title="Nuevo pedido" onClick={() => { onNewOrder(); onClose(); }}><Plus size={19} aria-hidden="true" /><span>Nuevo pedido</span></button>}
         </div>
       </div>
       <div className="control-secondary-panel">
@@ -58,7 +60,7 @@ export default function AppNavigation({ activeHref, open, onClose, onNewOrder }:
             </AppLink>;
           })}
         </nav>
-        {person && <div className="control-session"><strong>{person.name}{person.scope === "read" && <small>Solo lectura</small>}</strong><button type="button" onClick={() => void signOut()} aria-label="Cerrar sesión" title="Cerrar sesión"><LogOut size={18} aria-hidden="true" /></button></div>}
+        {person && <div className="control-session"><strong>{person.name}{person.scope === "read" && !person.permissions && <small>Solo lectura</small>}</strong><button type="button" onClick={() => void signOut()} aria-label="Cerrar sesión" title="Cerrar sesión"><LogOut size={18} aria-hidden="true" /></button></div>}
       </div>
     </aside>
   </>;

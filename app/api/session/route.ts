@@ -4,7 +4,7 @@ import { expiredCookie, fromOtherSite, sessionCookie, sessionPerson, sessionsEna
 
 const headers = { "Cache-Control": "no-store" };
 const fail = (error: string, status: number) => Response.json({ error }, { status, headers });
-const visible = (person: Person) => ({ id: person.id, name: person.name, scope: person.scope, canViewLogs: person.canViewLogs });
+const visible = (person: Person) => ({ id: person.id, name: person.name, scope: person.scope, canViewLogs: person.canViewLogs, permissions: person.permissions ?? null });
 
 export async function GET(request: Request) {
   const person = sessionsEnabled() ? await sessionPerson(request) : null;

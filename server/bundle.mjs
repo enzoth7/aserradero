@@ -86,6 +86,56 @@ var init_supabase = __esm({
   }
 });
 
+// app/permissions.ts
+function cleanPermissions(value) {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return void 0;
+  const entries = Object.entries(value).filter((entry) => isArea(entry[0]) && isLevel(entry[1]));
+  return entries.length ? Object.fromEntries(entries) : void 0;
+}
+function levelFor(person, area) {
+  if (!person) return "edit";
+  if (person.canViewLogs) return "edit";
+  if (!isArea(area)) return person.scope === "read" ? "view" : "edit";
+  const stored = person.permissions?.[area];
+  if (stored) return stored;
+  return person.scope === "read" ? "view" : "edit";
+}
+function areaForWrite(pathname, operation) {
+  if (capacityByOperation.test(pathname) && (operation === "ht" || operation === "marking" || operation === "treatment")) return "secadero";
+  return writeAreas.find(([pattern]) => pattern.test(pathname))?.[1];
+}
+var permissionAreas, isArea, isLevel, scopeFor, writeAreas, capacityByOperation;
+var init_permissions = __esm({
+  "app/permissions.ts"() {
+    "use strict";
+    permissionAreas = [
+      { id: "pedidos", name: "Pedidos", detail: "Pedidos activos, historial y novedades" },
+      { id: "productos", name: "Productos", detail: "Cat\xE1logo, niveles, clientes y proveedores" },
+      { id: "produccion", name: "Producci\xF3n", detail: "Planificaci\xF3n, producci\xF3n real, recursos y reglas" },
+      { id: "stock", name: "Stock", detail: "Stock, entradas, ajustes y movimientos" },
+      { id: "secadero", name: "Secadero", detail: "Programaci\xF3n, registro de HT y reglas" },
+      { id: "logistica", name: "Log\xEDstica", detail: "Viajes, transporte real, mapa y l\xEDmites" }
+    ];
+    isArea = (value) => permissionAreas.some((area) => area.id === value);
+    isLevel = (value) => value === "hidden" || value === "view" || value === "edit";
+    scopeFor = (permissions) => permissionAreas.some((area) => permissions[area.id] === "edit") ? "write" : "read";
+    writeAreas = [
+      [/^\/api\/orders\/[^/]+\/(shipments|transport)$/, "logistica"],
+      [/^\/api\/orders\/[^/]+\/production-plan$/, "produccion"],
+      [/^\/api\/orders\/[^/]+\/drying$/, "secadero"],
+      [/^\/api\/orders(\/|$)/, "pedidos"],
+      [/^\/api\/order-lines\/[^/]+\/production-allocations$/, "produccion"],
+      [/^\/api\/(products|product-levels|clients|client-products|client-sites|client-product-assets|providers)(\/|$)/, "productos"],
+      [/^\/api\/capacity\/(transport|trip-adjustments)$/, "logistica"],
+      [/^\/api\/(capacity|production-allocations|stock-production)(\/|$)/, "produccion"],
+      [/^\/api\/stock(\/|$)/, "stock"],
+      [/^\/api\/treatment(\/|$)/, "secadero"],
+      [/^\/api\/(logistics|shipments)(\/|$)/, "logistica"]
+    ];
+    capacityByOperation = /^\/api\/capacity\/(adjustments|internal-production)$/;
+  }
+});
+
 // app/auth/users.ts
 import { createHash, randomBytes, scrypt, scryptSync, timingSafeEqual } from "node:crypto";
 function fromMemory() {
@@ -102,8 +152,8 @@ function fromMemory() {
 async function getUsers(fresh = false) {
   if (memoryAccess()) return fromMemory();
   if (!fresh && cache && cache.until > Date.now()) return cache.users;
-  const rows = await supabaseServerRequest("/rest/v1/app_users?select=id,name,scope,can_view_logs,password_hash,active&order=name.asc");
-  const users = rows.map((row) => ({ id: row.id, name: row.name, scope: row.scope, canViewLogs: row.can_view_logs, passwordHash: row.password_hash, active: row.active }));
+  const rows = await supabaseServerRequest("/rest/v1/app_users?select=*&order=name.asc");
+  const users = rows.map((row) => ({ id: row.id, name: row.name, scope: row.scope, canViewLogs: row.can_view_logs, passwordHash: row.password_hash, active: row.active, permissions: cleanPermissions(row.permissions) }));
   cache = { users, until: Date.now() + CACHE_MS };
   return users;
 }
@@ -152,12 +202,15 @@ async function createUser(input) {
   const base = userKey(name).replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "") || "usuario";
   let id = base;
   for (let suffix = 2; users.some((user2) => user2.id === id); suffix += 1) id = `${base}-${suffix}`;
-  const user = { id, name, scope: input.canViewLogs ? "write" : input.scope, canViewLogs: input.canViewLogs, passwordHash: validPassword(input.password), active: true };
+  const permissions = input.canViewLogs ? void 0 : input.permissions;
+  const user = { id, name, scope: input.canViewLogs ? "write" : permissions ? scopeFor(permissions) : input.scope, canViewLogs: input.canViewLogs, passwordHash: validPassword(input.password), active: true, permissions };
   if (memoryAccess()) {
     memoryEdits.users.set(id, user);
     return user;
   }
-  await supabaseServerRequest("/rest/v1/app_users", { method: "POST", prefer: "return=minimal", body: JSON.stringify({ id, name, scope: user.scope, can_view_logs: user.canViewLogs, password_hash: user.passwordHash, active: true }) });
+  await supabaseServerRequest("/rest/v1/app_users", { method: "POST", prefer: "return=minimal", body: JSON.stringify({ id, name, scope: user.scope, can_view_logs: user.canViewLogs, password_hash: user.passwordHash, active: true, ...permissions ? { permissions } : {} }) }).catch((error) => {
+    throw missingColumn(error);
+  });
   cache = null;
   return user;
 }
@@ -171,8 +224,10 @@ async function updateUser(id, changes) {
     passwordHash: changes.password === void 0 ? current.passwordHash : validPassword(changes.password),
     active: changes.active ?? current.active,
     canViewLogs: changes.canViewLogs ?? current.canViewLogs,
-    scope: changes.scope ?? current.scope
+    scope: changes.scope ?? current.scope,
+    permissions: changes.permissions === void 0 ? current.permissions : changes.permissions ?? void 0
   };
+  if (changes.permissions) next.scope = scopeFor(changes.permissions);
   if (next.canViewLogs) next.scope = "write";
   if (!users.some((user) => {
     const item = user.id === id ? next : user;
@@ -182,15 +237,18 @@ async function updateUser(id, changes) {
     memoryEdits.users.set(id, next);
     return next;
   }
-  await supabaseServerRequest(`/rest/v1/app_users?id=eq.${encodeURIComponent(id)}`, { method: "PATCH", prefer: "return=minimal", body: JSON.stringify({ name: next.name, scope: next.scope, can_view_logs: next.canViewLogs, password_hash: next.passwordHash, active: next.active, updated_at: (/* @__PURE__ */ new Date()).toISOString() }) });
+  await supabaseServerRequest(`/rest/v1/app_users?id=eq.${encodeURIComponent(id)}`, { method: "PATCH", prefer: "return=minimal", body: JSON.stringify({ name: next.name, scope: next.scope, can_view_logs: next.canViewLogs, password_hash: next.passwordHash, active: next.active, updated_at: (/* @__PURE__ */ new Date()).toISOString(), ...changes.permissions !== void 0 ? { permissions: changes.permissions } : {} }) }).catch((error) => {
+    throw missingColumn(error);
+  });
   cache = null;
   return next;
 }
-var CACHE_MS, cache, memoryUsers, memoryHashes, memoryEdits, memoryAccess, decoy, MIN_PASSWORD;
+var CACHE_MS, cache, memoryUsers, memoryHashes, memoryEdits, memoryAccess, decoy, MIN_PASSWORD, missingColumn;
 var init_users = __esm({
   "app/auth/users.ts"() {
     "use strict";
     init_supabase();
+    init_permissions();
     CACHE_MS = 15e3;
     cache = null;
     memoryUsers = [
@@ -205,6 +263,7 @@ var init_users = __esm({
     memoryAccess = () => process.env.DATA_BACKEND === "memory";
     decoy = hashPassword(randomBytes(12).toString("hex"));
     MIN_PASSWORD = 8;
+    missingColumn = (error) => error instanceof Error && /permissions/.test(error.message) ? new Error("Falta aplicar la migraci\xF3n de permisos por \xE1rea (20261206120000_app_user_permissions.sql).") : error;
   }
 });
 
@@ -245,7 +304,7 @@ async function personById(id, version) {
   return user ? fromUser(user) : null;
 }
 function actorFor(person, via) {
-  return { id: person.id, name: person.name, scope: person.scope, shared: person.shared, canViewLogs: person.canViewLogs, via };
+  return { id: person.id, name: person.name, scope: person.scope, shared: person.shared, canViewLogs: person.canViewLogs, permissions: person.permissions, via };
 }
 function runAs(actor, task) {
   return storage.run(actor, task);
@@ -275,7 +334,7 @@ var init_access = __esm({
   "app/auth/access.ts"() {
     "use strict";
     init_users();
-    fromUser = (user) => ({ id: user.id, version: passwordVersion(user.passwordHash), name: user.name, scope: user.scope, shared: false, canViewLogs: user.canViewLogs });
+    fromUser = (user) => ({ id: user.id, version: passwordVersion(user.passwordHash), name: user.name, scope: user.scope, shared: false, canViewLogs: user.canViewLogs, permissions: user.permissions });
     sharedPerson = (scope, id = "") => ({ id, version: "", name: "Equipo", scope, shared: true, canViewLogs: false });
     storage = new AsyncLocalStorage();
     WINDOW_MS = 15 * 6e4;
@@ -536,7 +595,7 @@ var init_changes = __esm({
       rule("PATCH", "providers/:id", "Edit\xF3 el proveedor", "provider"),
       rule("DELETE", "providers/:id", "Elimin\xF3 el proveedor", "provider"),
       rule("POST", "users", "Cre\xF3 un usuario", "user"),
-      rule("PATCH", "users/:id", (body) => body.newPassword !== void 0 ? "Cambi\xF3 una contrase\xF1a" : body.active === false ? "Deshabilit\xF3 un usuario" : body.active === true ? "Habilit\xF3 un usuario" : "Edit\xF3 un usuario", "user"),
+      rule("PATCH", "users/:id", (body) => body.newPassword !== void 0 ? "Cambi\xF3 una contrase\xF1a" : body.active === false ? "Deshabilit\xF3 un usuario" : body.active === true ? "Habilit\xF3 un usuario" : body.permissions !== void 0 || body.canViewLogs !== void 0 ? "Cambi\xF3 los permisos de un usuario" : "Edit\xF3 un usuario", "user"),
       rule("POST", "stock/movements/receipts", "Registr\xF3 una entrada de stock"),
       rule("POST", "stock/movements/adjustments", "Ajust\xF3 el stock"),
       rule("POST", "stock/movements/:id/reverse", "Revirti\xF3 un movimiento de stock"),
@@ -783,17 +842,36 @@ var init_session = __esm({
 function writes(request, pathname) {
   return !["GET", "HEAD", "OPTIONS"].includes(request.method) && !(request.method === "POST" && readOnlyPost.test(pathname));
 }
+async function areaDenied(actor, request, pathname) {
+  if (actor.canViewLogs) return null;
+  let operation;
+  if (capacityByOperation.test(pathname)) operation = (await request.clone().json().catch(() => ({}))).operation;
+  const area = areaForWrite(pathname, operation);
+  if (!area || levelFor(actor, area) === "edit") return null;
+  const name = permissionAreas.find((item) => item.id === area)?.name ?? area;
+  return denied(`Tu usuario no puede modificar ${name}. Ped\xEDselo a un administrador.`, 403);
+}
 async function guard(request, pathname) {
   if (!pathname.startsWith("/api/") || pathname === "/api/session") return {};
   const internal = currentActor();
-  if (internal) return internal.scope === "read" && writes(request, pathname) ? { response: denied("Tu usuario es de solo lectura.", 403) } : { actor: internal };
+  if (internal) {
+    if (!writes(request, pathname)) return { actor: internal };
+    if (internal.scope === "read" && !internal.permissions) return { response: denied("Tu usuario es de solo lectura.", 403) };
+    const blocked = await areaDenied(internal, request, pathname);
+    return blocked ? { response: blocked } : { actor: internal };
+  }
   if (!accessRequired()) return {};
   if (!sessionsEnabled()) return { response: denied("El acceso no est\xE1 configurado en el servidor.", 503) };
   const person = await sessionPerson(request);
   if (!person) return { response: denied("Ingres\xE1 con tu usuario para continuar.", 401) };
   if (writes(request, pathname)) {
     if (fromOtherSite(request)) return { response: denied("La operaci\xF3n lleg\xF3 desde otro sitio y se rechaz\xF3.", 403) };
-    if (person.scope === "read" && !(request.method === "PATCH" && ownAccount.test(pathname))) return { response: denied("Tu usuario es de solo lectura.", 403) };
+    const own = request.method === "PATCH" && ownAccount.test(pathname);
+    if (person.scope === "read" && !person.permissions && !own) return { response: denied("Tu usuario es de solo lectura.", 403) };
+    const actor = actorFor(person, "web");
+    const blocked = own ? null : await areaDenied(actor, request, pathname);
+    if (blocked) return { response: blocked };
+    return { actor };
   }
   return { actor: actorFor(person, "web") };
 }
@@ -803,6 +881,7 @@ var init_guard = __esm({
     "use strict";
     init_access();
     init_session();
+    init_permissions();
     denied = (error, status) => Response.json({ error }, { status, headers: { "Cache-Control": "no-store" } });
     readOnlyPost = /^\/api\/client-product-assets\/[^/]+\/signed-url$/;
     ownAccount = /^\/api\/users\/[^/]+$/;
@@ -5704,7 +5783,7 @@ var init_route20 = __esm({
     init_session();
     headers = { "Cache-Control": "no-store" };
     fail = (error, status) => Response.json({ error }, { status, headers });
-    visible = (person) => ({ id: person.id, name: person.name, scope: person.scope, canViewLogs: person.canViewLogs });
+    visible = (person) => ({ id: person.id, name: person.name, scope: person.scope, canViewLogs: person.canViewLogs, permissions: person.permissions ?? null });
   }
 });
 
@@ -6015,7 +6094,7 @@ var init_access2 = __esm({
     "use strict";
     init_access();
     fail2 = (error, status) => Response.json({ error }, { status, headers: { "Cache-Control": "no-store" } });
-    visibleUser = ({ id, name, scope, canViewLogs, active, passwordHash }) => ({ id, name, scope, canViewLogs, active, hasPassword: Boolean(passwordHash) });
+    visibleUser = ({ id, name, scope, canViewLogs, active, passwordHash, permissions }) => ({ id, name, scope, canViewLogs, active, hasPassword: Boolean(passwordHash), permissions: permissions ?? null });
   }
 });
 
@@ -6039,7 +6118,8 @@ async function POST14(request) {
       name: typeof body.name === "string" ? body.name : "",
       password: typeof body.newPassword === "string" ? body.newPassword : "",
       scope: body.scope === "read" ? "read" : "write",
-      canViewLogs: body.canViewLogs === true
+      canViewLogs: body.canViewLogs === true,
+      permissions: cleanPermissions(body.permissions)
     });
     return Response.json({ user: visibleUser(user) }, { status: 201, headers: { "Cache-Control": "no-store" } });
   } catch (error) {
@@ -6051,6 +6131,7 @@ var init_route30 = __esm({
     "use strict";
     init_users();
     init_access2();
+    init_permissions();
   }
 });
 
@@ -6959,7 +7040,7 @@ async function PATCH12(request, context) {
   const own = id === actor.id;
   if (!own && !actor.canViewLogs) return fail2("S\xF3lo pod\xE9s cambiar tu propia cuenta.", 403);
   const body = await request.json().catch(() => ({}));
-  const changesAccess = body.active !== void 0 || body.canViewLogs !== void 0 || body.scope !== void 0;
+  const changesAccess = body.active !== void 0 || body.canViewLogs !== void 0 || body.scope !== void 0 || body.permissions !== void 0;
   if (own && changesAccess) return fail2("No pod\xE9s cambiar tu propio acceso. Ped\xEDselo a otro administrador.", 403);
   const newPassword = typeof body.newPassword === "string" ? body.newPassword : void 0;
   try {
@@ -6977,7 +7058,8 @@ async function PATCH12(request, context) {
       password: newPassword,
       active: typeof body.active === "boolean" ? body.active : void 0,
       canViewLogs: typeof body.canViewLogs === "boolean" ? body.canViewLogs : void 0,
-      scope: body.scope === "read" || body.scope === "write" ? body.scope : void 0
+      scope: body.scope === "read" || body.scope === "write" ? body.scope : void 0,
+      permissions: body.permissions === void 0 ? void 0 : body.permissions === null ? null : cleanPermissions(body.permissions) ?? null
     });
     if (!user) return fail2("El usuario no existe.", 404);
     const headers2 = { "Cache-Control": "no-store" };
@@ -6997,6 +7079,7 @@ var init_route63 = __esm({
     init_session();
     init_users();
     init_access2();
+    init_permissions();
   }
 });
 

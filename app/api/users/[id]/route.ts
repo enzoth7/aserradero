@@ -2,6 +2,7 @@ import { clearFailures, noteFailure, personForPassword, tooManyFailures } from "
 import { sessionCookie } from "../../../auth/session";
 import { updateUser } from "../../../auth/users";
 import { accountActor, fail, visibleUser } from "../access";
+import { cleanPermissions } from "../../../permissions";
 
 export async function PATCH(request: Request, context: { params: Promise<{ id: string }> }) {
   const actor = accountActor();
@@ -10,7 +11,7 @@ export async function PATCH(request: Request, context: { params: Promise<{ id: s
   const own = id === actor.id;
   if (!own && !actor.canViewLogs) return fail("Sólo podés cambiar tu propia cuenta.", 403);
   const body = await request.json().catch(() => ({})) as Record<string, unknown>;
-  const changesAccess = body.active !== undefined || body.canViewLogs !== undefined || body.scope !== undefined;
+  const changesAccess = body.active !== undefined || body.canViewLogs !== undefined || body.scope !== undefined || body.permissions !== undefined;
   if (own && changesAccess) return fail("No podés cambiar tu propio acceso. Pedíselo a otro administrador.", 403);
   const newPassword = typeof body.newPassword === "string" ? body.newPassword : undefined;
 
@@ -27,6 +28,7 @@ export async function PATCH(request: Request, context: { params: Promise<{ id: s
       active: typeof body.active === "boolean" ? body.active : undefined,
       canViewLogs: typeof body.canViewLogs === "boolean" ? body.canViewLogs : undefined,
       scope: body.scope === "read" || body.scope === "write" ? body.scope : undefined,
+      permissions: body.permissions === undefined ? undefined : body.permissions === null ? null : cleanPermissions(body.permissions) ?? null,
     });
     if (!user) return fail("El usuario no existe.", 404);
     const headers: Record<string, string> = { "Cache-Control": "no-store" };
