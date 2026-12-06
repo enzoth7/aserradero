@@ -5785,14 +5785,14 @@ table input, table select, table button { max-width: 100%; }
 }
 
 @media (max-width: 1100px) {
-  table:not(.production-board):not(.quantity-grid):not(.levels-sheet):not(.matrix-sheet-table):not(.logistics-planning-board) { display: block; }
-  table:not(.production-board):not(.quantity-grid):not(.levels-sheet):not(.matrix-sheet-table):not(.logistics-planning-board) thead { display: block; }
-  table:not(.production-board):not(.quantity-grid):not(.levels-sheet):not(.matrix-sheet-table):not(.logistics-planning-board) thead tr { display: flex; flex-wrap: wrap; gap: 4px; padding: 6px; background: var(--nav-bg); }
-  table:not(.production-board):not(.quantity-grid):not(.levels-sheet):not(.matrix-sheet-table):not(.logistics-planning-board) thead th { flex: 1 1 140px; width: auto !important; padding: 5px 7px; border: 0; }
-  table:not(.production-board):not(.quantity-grid):not(.levels-sheet):not(.matrix-sheet-table):not(.logistics-planning-board) tbody { display: grid; gap: 8px; }
-  table:not(.production-board):not(.quantity-grid):not(.levels-sheet):not(.matrix-sheet-table):not(.logistics-planning-board) tbody tr { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); border: 1px solid var(--line); border-radius: 8px; }
-  table:not(.production-board):not(.quantity-grid):not(.levels-sheet):not(.matrix-sheet-table):not(.logistics-planning-board) tbody tr > * { width: auto !important; display: grid; grid-template-columns: minmax(80px, 38%) minmax(0, 1fr); gap: 6px; align-items: start; padding: 7px 9px; border-right: 0; text-align: left !important; }
-  table:not(.production-board):not(.quantity-grid):not(.levels-sheet):not(.matrix-sheet-table):not(.logistics-planning-board) tbody tr > *::before { content: attr(data-column-label); color: var(--muted); font-size: 11px; font-weight: 500; }
+  table:not(.production-board):not(.quantity-grid):not(.levels-sheet):not(.matrix-sheet-table):not(.logistics-planning-board):not(.access-matrix) { display: block; }
+  table:not(.production-board):not(.quantity-grid):not(.levels-sheet):not(.matrix-sheet-table):not(.logistics-planning-board):not(.access-matrix) thead { display: block; }
+  table:not(.production-board):not(.quantity-grid):not(.levels-sheet):not(.matrix-sheet-table):not(.logistics-planning-board):not(.access-matrix) thead tr { display: flex; flex-wrap: wrap; gap: 4px; padding: 6px; background: var(--nav-bg); }
+  table:not(.production-board):not(.quantity-grid):not(.levels-sheet):not(.matrix-sheet-table):not(.logistics-planning-board):not(.access-matrix) thead th { flex: 1 1 140px; width: auto !important; padding: 5px 7px; border: 0; }
+  table:not(.production-board):not(.quantity-grid):not(.levels-sheet):not(.matrix-sheet-table):not(.logistics-planning-board):not(.access-matrix) tbody { display: grid; gap: 8px; }
+  table:not(.production-board):not(.quantity-grid):not(.levels-sheet):not(.matrix-sheet-table):not(.logistics-planning-board):not(.access-matrix) tbody tr { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); border: 1px solid var(--line); border-radius: 8px; }
+  table:not(.production-board):not(.quantity-grid):not(.levels-sheet):not(.matrix-sheet-table):not(.logistics-planning-board):not(.access-matrix) tbody tr > * { width: auto !important; display: grid; grid-template-columns: minmax(80px, 38%) minmax(0, 1fr); gap: 6px; align-items: start; padding: 7px 9px; border-right: 0; text-align: left !important; }
+  table:not(.production-board):not(.quantity-grid):not(.levels-sheet):not(.matrix-sheet-table):not(.logistics-planning-board):not(.access-matrix) tbody tr > *::before { content: attr(data-column-label); color: var(--muted); font-size: 11px; font-weight: 500; }
   .levels-sheet, .matrix-sheet-table { display: block; }
   .levels-sheet thead, .matrix-sheet-table thead, .levels-sheet tbody, .matrix-sheet-table tbody { display: block; }
   .levels-sheet thead tr, .matrix-resource-name-row { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
@@ -7510,6 +7510,15 @@ body { overflow-x: clip; }
 .access-option.level-edit input { accent-color: #26734c; }
 .access-option.level-view input { accent-color: #2b5f8a; }
 .access-option.level-hidden input { accent-color: #8a8f96; }
+/* La matriz siempre es tabla (en pantallas angostas también) y cada opción queda centrada bajo su encabezado. */
+.modal-shell table.access-matrix { display: table; table-layout: fixed; }
+.modal-shell table.access-matrix thead { display: table-header-group; }
+.modal-shell table.access-matrix tbody { display: table-row-group; }
+.modal-shell table.access-matrix tr { display: table-row; }
+.modal-shell table.access-matrix th, .modal-shell table.access-matrix td { display: table-cell; vertical-align: middle; }
+.modal-shell table.access-matrix thead th:first-child, .modal-shell table.access-matrix tbody th { width: 40%; text-align: left; }
+.modal-shell table.access-matrix thead th:not(:first-child), .modal-shell table.access-matrix td { width: 20%; text-align: center; }
+.modal-shell table.access-matrix .access-option { display: grid; margin: 0 auto; }
 .access-hint { margin: 0; color: var(--muted); font-size: 12px; }
 /* En un área de solo lectura no se ofrecen los botones para crear o cargar (el servidor igual los rechaza). */
 .dashboard-main[data-readonly="true"] .primary-button:not(.modal-shell .primary-button) { display: none !important; }
