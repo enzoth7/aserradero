@@ -3984,8 +3984,8 @@ h3 {
 .stock-destination-list li small { color: var(--muted); }
 .stock-destination-list li > span { font-weight: 750; font-variant-numeric: tabular-nums; }
 .stock-destination-note { margin: 0 0 10px; color: var(--muted); font-size: 13px; }
-.stock-table td:first-child > button { width: 100%; display: grid; gap: 2px; border: 0; background: transparent; color: inherit; text-align: left; cursor: pointer; }
-.stock-table td:first-child strong { font-size: 12px; }
+.stock-table td.stock-name-cell > button { width: 100%; display: grid; gap: 2px; border: 0; background: transparent; color: inherit; text-align: left; cursor: pointer; }
+.stock-table td.stock-name-cell strong { font-size: 12px; }
 .stock-empty-copy { margin: 0; padding: 24px; color: var(--muted); font-size: 12px; text-align: center; }
 .stock-detail-modal { width: min(1120px, calc(100vw - 32px)); max-height: calc(100vh - 30px); overflow-y: auto; }
 .stock-detail-balance { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; align-items: stretch; }
@@ -7546,3 +7546,5 @@ body { overflow-x: clip; }
 .line-heat-badge { display: inline-flex; align-items: center; min-height: 24px; padding: 0 8px; border: 1px solid; border-radius: 999px; font-size: 12px; font-weight: 650; white-space: nowrap; }
 .ht-undefined-warning { margin: 0; padding: 10px 12px; border: 1px solid #f6d58a; border-radius: var(--radius); background: #fff7e0; color: #92400e; font-size: 13px; line-height: 1.4; }
 .ht-undefined-warning strong { color: #7c2d12; }
+/* Stock: el código es corto; el artículo se lleva el espacio. */
+.stock-table th.stock-code-col { width: 96px; }

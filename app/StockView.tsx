@@ -348,13 +348,13 @@ function StockInventory({ title, rows, providers, loading, error, onChanged, foc
       {loading && !rows.length ? <LoadingState label="Cargando stock" rows={8} /> : <div className="stock-table-wrap">
         <table className="stock-table" data-column-filters="off">
           <thead><tr>
-            {([["code", "Código", false], ["name", "Artículo", false], ["measure", "Medida", false]] as const).map(([key, label, numeric]) => <th key={key} scope="col" aria-sort={sort?.key === key ? (sort.direction === "asc" ? "ascending" : "descending") : undefined}><SortHeader label={label} sortKey={key} sort={sort} onSort={setSort} numeric={numeric} /></th>)}
+            {([["code", "Código", false], ["name", "Artículo", false], ["measure", "Medida", false]] as const).map(([key, label, numeric]) => <th key={key} scope="col" className={key === "code" ? "stock-code-col" : undefined} aria-sort={sort?.key === key ? (sort.direction === "asc" ? "ascending" : "descending") : undefined}><SortHeader label={label} sortKey={key} sort={sort} onSort={setSort} numeric={numeric} /></th>)}
             {stockPlantColumns.map(({ column, label }) => <th key={column} scope="col" aria-sort={sort?.key === column ? (sort.direction === "asc" ? "ascending" : "descending") : undefined}><SortHeader label={label} sortKey={column} sort={sort} onSort={setSort} numeric /></th>)}
             <th scope="col">Acciones</th>
           </tr></thead>
           <tbody>{visible.map((row) => <tr key={row.product.id}>
             <td>{row.product.code ?? "—"}</td>
-            <td><button type="button" onClick={() => setSelectedId(row.product.id)}><strong>{productName(row)}</strong></button></td>
+            <td className="stock-name-cell"><button type="button" onClick={() => setSelectedId(row.product.id)}><strong>{productName(row)}</strong></button></td>
             <td>{row.product.measure ?? "Sin medida"}</td>
             {stockPlantColumns.map(({ column, label }) => <td key={column} className={plant(row, column) > 0 ? "stock-quantity has-stock" : "stock-quantity"}>
               <button type="button" className="stock-quantity-link" aria-label={`${label}: ${number.format(plant(row, column))} unidades de ${productName(row)}. Ver a qué cliente está reservado`} onClick={() => setDestination({ productId: row.product.id, field: stockPlantField(row, column), label })}>{number.format(plant(row, column))}</button>
