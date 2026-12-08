@@ -1,7 +1,7 @@
 import type { Product } from "./data.ts";
 
 export type StockState = "pending_treatment" | "ready";
-export type StockMovementType = "internal_production" | "supplier_receipt" | "production_receipt" | "treatment_out" | "treatment_in" | "treatment_reversal_out" | "treatment_reversal_in" | "dispatch" | "return" | "waste" | "adjustment" | "reversal";
+export type StockMovementType = "initial_stock" | "internal_production" | "supplier_receipt" | "production_receipt" | "treatment_out" | "treatment_in" | "treatment_reversal_out" | "treatment_reversal_in" | "dispatch" | "return" | "waste" | "adjustment" | "reversal";
 export type TreatmentBatchStatus = "posted" | "reversal";
 
 export interface StockMovement {

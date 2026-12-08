@@ -1,14 +1,18 @@
 import { getCapacity, getOrders, getProviders } from "../store";
 import { getTransportRuns } from "../logistics-store";
 import { getOrderOperationalStatus, getOrderRequestedDate, isOrderClosed } from "../../data";
-import { canonicalProductName, productHeatTreatmentLabel } from "../../classification";
+import { canonicalProductName } from "../../classification";
 
 function iso(date: Date) { return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}`; }
 function productLabel(value: string) { return canonicalProductName(value).trim(); }
 
-function treatmentSummary(lines: Array<{ product: string }>) {
-  const labels = new Set(lines.map((line) => productHeatTreatmentLabel(line.product)).filter(Boolean));
-  return (["Con HT", "Sin HT"] as const).filter((label) => labels.has(label)).join(" y ");
+/** Con HT / Sin HT / A definir según lo que dice cada línea del pedido (el HT no es parte del producto). */
+function treatmentSummary(lines: Array<{ orderLineId: string }>, orderLines: Array<{ id: string; requiresTreatment?: boolean | null }>) {
+  const labels = new Set(lines.map((line) => {
+    const value = orderLines.find((item) => item.id === line.orderLineId)?.requiresTreatment;
+    return value === true ? "Con HT" : value === false ? "Sin HT" : "HT a definir";
+  }));
+  return (["Con HT", "Sin HT", "HT a definir"] as const).filter((label) => labels.has(label)).join(" y ");
 }
 
 export async function GET(request: Request) {
@@ -29,7 +33,7 @@ export async function GET(request: Request) {
     totalQuantity: shipment.lines.reduce((sum, line) => sum + line.plannedQuantity, 0),
     productLines: shipment.lines.map((line) => `${productLabel(line.product)} (${line.plannedQuantity})`),
     productSummary: shipment.lines.map((line) => `${productLabel(line.product)} (${line.plannedQuantity})`).join(" · "),
-    treatmentSummary: treatmentSummary(shipment.lines),
+    treatmentSummary: treatmentSummary(shipment.lines, order.lines),
   })));
   const inRange = (date?: string) => Boolean(date && date >= from && date <= to);
   const production = orders.filter((order) => getOrderOperationalStatus(order) !== "cancelled").flatMap((order) => {

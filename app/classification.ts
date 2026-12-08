@@ -60,22 +60,31 @@ export const defaultProductLevels: ProductLevel[] = [
   { id: "identificacion", label: "Identificación", system: false, options: ["N° 1", "N° 3", "N° 6", "Punto Azul", "Punto Rojo", "Punto Negro", "N° 3 Punto Azul"] },
   { id: "corte-esquina", label: "Corte esquina", system: false, options: ["Con corte", "Sin corte", "Con corte en maquina"] },
   { id: "terminacion", label: "Terminación", system: false, options: ["Cepillado", "Rebaje en todas las tablas del piso", "Rústico"] },
-  { id: TREATMENT_LEVEL, label: "Tratamiento", system: true, options: ["Sin HT", "Con HT"] },
+  // Solo informativo: qué maneja habitualmente el cliente. No forma parte del nombre ni de la identidad del producto.
+  { id: TREATMENT_LEVEL, label: "Tratamiento habitual", system: true, options: ["Sin HT", "Con HT"] },
   { id: LOGO_LEVEL, label: "Logo propio", system: false, options: ["A", "Crufi", "MSJ"] },
 ];
 
 export const requiresHeatTreatment = (value?: string) => Boolean(value?.trim().startsWith("Con HT"));
 
-/** Presentación de nombres históricos: el atributo del catálogo se llama HT. */
-export function canonicalProductName(value: string) {
+/** Nombres históricos: «marcado» es HT. */
+function legacyHeatNames(value: string) {
   return value
     .replace(/\bSin marcado\b/giu, "Sin HT")
     .replace(/\bCon marcado\b/giu, "Con HT")
     .replace(/\bMarcado\b/giu, "Con HT");
 }
 
+/** Nombre a mostrar. El HT no es parte del producto (es el estado de cada unidad): se quita de los nombres guardados. */
+export function canonicalProductName(value: string) {
+  return legacyHeatNames(value)
+    .replace(/\s*[·/]\s*(Con|Sin) HT\b/giu, "")
+    .replace(/^(Con|Sin) HT\s*[·/]\s*/iu, "")
+    .trim();
+}
+
 export function productHeatTreatmentLabel(value: string): "Con HT" | "Sin HT" | "" {
-  const name = canonicalProductName(value);
+  const name = legacyHeatNames(value);
   if (/\bSin HT\b/iu.test(name)) return "Sin HT";
   if (/\bCon HT\b/iu.test(name)) return "Con HT";
   return "";
@@ -124,17 +133,16 @@ type NameShape = Pick<Product, "kind" | "measure" | "attributes" | "requiresTrea
 export function buildProductName(product: NameShape, levels: ProductLevel[] = defaultProductLevels, options: { fallbackHeat?: boolean } = {}) {
   const parts: Array<string | undefined> = [kindNames[product.kind], product.measure?.trim()];
   for (const level of levels) {
-    if (level.id === MEASURE_LEVEL) continue;
+    if (level.id === MEASURE_LEVEL || level.id === TREATMENT_LEVEL) continue;
     parts.push(level.id === TREATMENT_LEVEL && options.fallbackHeat === false ? product.attributes?.[TREATMENT_LEVEL]?.trim() : levelValue(product, level.id));
   }
   return parts.filter(Boolean).join(" · ");
 }
 
-/** Identidad del producto: tipo, medida y todos sus valores, sin el cliente. La base calcula la misma clave. */
+/** Identidad del producto: tipo, medida y todos sus valores, sin el cliente ni el tratamiento habitual. La base calcula la misma clave. */
 export function productKey(product: NameShape) {
   const attributes = cleanAttributes(product.attributes);
-  const treatment = treatmentOf(product);
-  if (treatment) attributes[TREATMENT_LEVEL] = treatment;
+  delete attributes[TREATMENT_LEVEL];
   const pairs = Object.entries(attributes).sort(([left], [right]) => (left < right ? -1 : left > right ? 1 : 0)).map(([key, value]) => `${key}=${value.toLowerCase()}`);
   return [product.kind.toLowerCase(), normalizeMeasure(product.measure), ...pairs].join("|");
 }

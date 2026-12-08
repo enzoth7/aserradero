@@ -233,6 +233,8 @@ function TransportResultModal({ shipment, order, run, onClose, onSaved, onError 
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
   const canCancel = ["planned", "ready", "loaded"].includes(shipment.status);
+  // Líneas cuyo «Lleva HT» todavía está a definir: si salen así, se descuentan de Sin HT.
+  const undefinedHeat = shipment.lines.filter((line) => { const orderLine = order.lines.find((item) => item.id === line.orderLineId); return orderLine && orderLine.requiresTreatment !== true && orderLine.requiresTreatment !== false; });
   const submit = async (event: FormEvent) => {
     event.preventDefault(); setError(""); setSaving(true);
     let advanced = false;
@@ -272,6 +274,7 @@ function TransportResultModal({ shipment, order, run, onClose, onSaved, onError 
       <label>Fecha real<input type="date" max={dateKey()} value={actualDate} onChange={(event) => setActualDate(event.target.value)} required /></label>
       {transported && <>{shipment.lines.map((line) => <label key={line.id}>{displayProduct(line.product)}<input type="number" min="0" max={line.loadedQuantity ?? line.plannedQuantity} step="1" value={quantities[String(line.id)] ?? 0} disabled={["loaded", "dispatched"].includes(shipment.status)} onChange={(event) => setQuantities((current) => ({ ...current, [String(line.id)]: Number(event.target.value) }))} /></label>)}</>}
       {!transported && <p>La salida se cancelará y los palets listos volverán a estar disponibles para planificar.</p>}
+      {transported && undefinedHeat.length > 0 && <p className="ht-undefined-warning" role="alert"><strong>Falta definir si lleva HT:</strong> {undefinedHeat.map((line) => displayProduct(line.product)).join(", ")}. Definilo en el pedido (pestaña Pedido). Si sale igual, se descuenta del stock Sin HT.</p>}
       {error && <p className="form-error" role="alert">{error}</p>}
       <div className="modal-actions"><button type="button" className="secondary-button" onClick={onClose}>Cancelar</button><AsyncButton type="submit" className="primary-button" loading={saving}>Guardar resultado</AsyncButton></div>
     </form>

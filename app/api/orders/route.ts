@@ -25,8 +25,13 @@ export async function POST(request: Request) {
   // Compatibilidad: integraciones viejas envían un único producto con clientProductId + requested.
   const rawLines = Array.isArray(payload.lines) ? payload.lines : payload.clientProductId !== undefined ? [{ clientProductId: payload.clientProductId, quantity: payload.requested }] : [];
   const lines = rawLines
-    .map((line) => ({ clientProductId: line.clientProductId, quantity: Number(line.quantity), fromStock: (line as { fromStock?: unknown }).fromStock === undefined ? undefined : Number((line as { fromStock?: unknown }).fromStock) }))
-    .filter((line): line is { clientProductId: number | string; quantity: number; fromStock: number | undefined } => (typeof line.clientProductId === "number" || typeof line.clientProductId === "string") && Number.isInteger(line.quantity) && line.quantity > 0);
+    .map((line) => {
+      const extra = line as { fromStock?: unknown; requiresTreatment?: unknown };
+      // Lleva HT: true sí, false no; cualquier otro valor queda a definir.
+      return { clientProductId: line.clientProductId, quantity: Number(line.quantity), fromStock: extra.fromStock === undefined ? undefined : Number(extra.fromStock),
+        requiresTreatment: typeof extra.requiresTreatment === "boolean" ? extra.requiresTreatment : null };
+    })
+    .filter((line): line is { clientProductId: number | string; quantity: number; fromStock: number | undefined; requiresTreatment: boolean | null } => (typeof line.clientProductId === "number" || typeof line.clientProductId === "string") && Number.isInteger(line.quantity) && line.quantity > 0);
   const orderDate = typeof payload.orderDate === "string" && isoDate.test(payload.orderDate) ? payload.orderDate : "";
   const plannedDate = typeof payload.plannedDate === "string" && isoDate.test(payload.plannedDate) ? payload.plannedDate : "";
   const requiredOperations: CapacityOperation[] = Array.isArray(payload.requiredOperations) ? payload.requiredOperations.filter((item): item is CapacityOperation => operations.includes(item as CapacityOperation)) : [];

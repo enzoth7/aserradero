@@ -4,13 +4,16 @@ import { ArrowDownToLine, ChevronRight, RotateCcw, Search } from "lucide-react";
 import { useCallback, useEffect, useMemo, useState, type FormEvent } from "react";
 import { AsyncButton, FieldError, LoadingState, ModalShell } from "./components/ui";
 import SortHeader, { compareValues, type SortState } from "./components/SortHeader";
-import { canonicalProductName } from "./classification";
-import type { OperationOrder, Provider } from "./data";
+import { canonicalProductName, defaultProductLevels, type ProductLevel } from "./classification";
+import StockProductPicker from "./components/StockProductPicker";
+import { isActiveProvider, type OperationOrder, type Provider } from "./data";
+import { useSession } from "./components/SessionGate";
+import type { ProductionResource } from "./production-capacity";
 import { orderStockReservations, scopeStockInventory, stockPlantColumns, stockPlantField, stockPlantQuantity, stockQuantityBreakdown, stockStateLabel, type StockDetail, type StockInventoryScope, type StockPlantColumn, type StockQuantityField, type StockSummaryRow } from "./stock";
 
 const number = new Intl.NumberFormat("es-UY", { maximumFractionDigits: 1 });
 const dateTime = new Intl.DateTimeFormat("es-UY", { dateStyle: "short", timeStyle: "short", timeZone: "America/Montevideo" });
-const movementCopy: Record<string, string> = { internal_production: "Producción interna", supplier_receipt: "Recepción de proveedor", production_receipt: "Producción confirmada", treatment_out: "Sale a HT", treatment_in: "HT realizado", treatment_reversal_out: "Reversión de HT", treatment_reversal_in: "Retorno por reversión", dispatch: "Despacho", return: "Devolución", waste: "Merma", adjustment: "Ajuste", reversal: "Reversión" };
+const movementCopy: Record<string, string> = { initial_stock: "Stock inicial", internal_production: "Producción interna", supplier_receipt: "Recepción de proveedor", production_receipt: "Producción confirmada", treatment_out: "Sale a HT", treatment_in: "HT realizado", treatment_reversal_out: "Reversión de HT", treatment_reversal_in: "Retorno por reversión", dispatch: "Despacho", return: "Devolución", waste: "Merma", adjustment: "Ajuste", reversal: "Reversión" };
 
 function localDateTimeValue() {
   const formatter = new Intl.DateTimeFormat("en-CA", { timeZone: "America/Montevideo", year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hourCycle: "h23" });
@@ -53,10 +56,107 @@ async function requestStockDetail(productId: string): Promise<StockDetail> {
   return payload.stock;
 }
 
+const entryOrigins = [{ value: "supplier_receipt", label: "Recepción de proveedor" }, { value: "internal_production", label: "Producción interna" }, { value: "return", label: "Devolución" }, { value: "initial_stock", label: "Stock inicial" }] as const;
+const providerTypeOrder = ["Aserradero", "Importador", "Transporte"];
+const resourceTypeLabels: Array<[ProductionResource["resourceType"], string]> = [["internal_factory", "Fábrica"], ["internal_crew", "Cuadrillas"], ["external_supplier", "Externos"]];
+
+/** Entrada de stock en una sola pantalla: se eligen los productos como en «Producir para stock» y se completan los datos del ingreso. */
 export function StockEntryModal({ rows, providers, onClose, onSaved }: { rows: StockSummaryRow[]; providers: Provider[]; onClose: () => void; onSaved: () => void }) {
-  const [saving, setSaving] = useState(false); const [error, setError] = useState(""); const [movementType, setMovementType] = useState("supplier_receipt");
-  const submit = async (event: FormEvent<HTMLFormElement>) => { event.preventDefault(); setSaving(true); setError(""); const form = new FormData(event.currentTarget); const response = await fetch("/api/stock/movements/receipts", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ productId: form.get("productId"), stockState: form.get("stockState"), quantity: Number(form.get("quantity")), movementType, providerId: form.get("providerId") || undefined, sourceReference: form.get("sourceReference"), occurredAt: new Date(String(form.get("occurredAt"))).toISOString(), responsible: form.get("responsible"), note: form.get("note") }) }); const payload = await response.json() as { error?: string }; setSaving(false); if (!response.ok) return setError(payload.error ?? "No se pudo registrar la entrada."); onSaved(); };
-  return <ModalShell title="Registrar entrada de stock" description="Suma unidades al libro; el movimiento original queda inmutable." onClose={onClose}><form className="stock-action-form" onSubmit={submit}><label className="field-wide">Producto<select name="productId" required><option value="" disabled>Seleccionar producto</option>{rows.map((row) => <option value={row.product.id} key={row.product.id}>{productName(row)}</option>)}</select></label><label>Origen<select value={movementType} onChange={(event) => setMovementType(event.target.value)}><option value="supplier_receipt">Recepción de proveedor</option><option value="internal_production">Producción interna</option><option value="return">Devolución</option></select></label><label>Estado<select name="stockState"><option value="pending_treatment">Sin HT, necesita HT</option><option value="ready">Con HT o no lo necesita</option></select></label>{movementType === "supplier_receipt" && <label>Proveedor<select name="providerId" required><option value="" disabled>Seleccionar</option>{providers.filter((provider) => provider.type !== "Transporte").map((provider) => <option key={provider.id} value={provider.id}>{provider.name}</option>)}</select></label>}<label>Cantidad<input name="quantity" type="number" min="1" step="1" required /></label><label>Momento<input name="occurredAt" type="datetime-local" defaultValue={localDateTimeValue()} required /></label><label>Responsable<input name="responsible" required /></label><label>Referencia<input name="sourceReference" placeholder="Remito, lote u OC" /></label><label className="field-wide">Observación<textarea name="note" rows={2} /></label><FieldError id="stock-entry-error">{error}</FieldError><div className="modal-actions"><button type="button" className="secondary-button" onClick={onClose}>Cancelar</button><AsyncButton type="submit" className="primary-button" loading={saving}>Registrar entrada</AsyncButton></div></form></ModalShell>;
+  const products = useMemo(() => rows.map((row) => row.product).sort((left, right) => (left.code ?? "").localeCompare(right.code ?? "", "es", { numeric: true }) || canonicalProductName(left.stockName ?? "").localeCompare(canonicalProductName(right.stockName ?? ""), "es")), [rows]);
+  const [levels, setLevels] = useState<ProductLevel[]>(defaultProductLevels);
+  const [picked, setPicked] = useState<string[]>([]);
+  const [targets, setTargets] = useState<Record<string, number>>({});
+  const [movementType, setMovementType] = useState<(typeof entryOrigins)[number]["value"]>("supplier_receipt");
+  const [stockState, setStockState] = useState<"pending_treatment" | "ready">("pending_treatment");
+  const [providerId, setProviderId] = useState("");
+  const [providerOptions, setProviderOptions] = useState(providers);
+  const [resources, setResources] = useState<ProductionResource[]>([]);
+  const [resourceId, setResourceId] = useState("");
+  const [occurredAt, setOccurredAt] = useState(localDateTimeValue);
+  // El responsable es quien inició sesión; el servidor lo vuelve a tomar de la sesión.
+  const responsible = useSession().person?.name ?? "";
+  const [note, setNote] = useState("");
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState("");
+  useEffect(() => {
+    let active = true;
+    void fetch("/api/product-levels").then(async (response) => response.ok ? (await response.json() as { levels?: ProductLevel[] }).levels : undefined)
+      .then((next) => { if (active && next?.length) setLevels(next); }).catch(() => undefined);
+    // Proveedores al día: incluye los que se agregaron después de abrir Stock.
+    void fetch("/api/providers").then(async (response) => response.ok ? (await response.json() as { providers?: Provider[] }).providers : undefined)
+      .then((next) => { if (active && next) setProviderOptions(next.filter(isActiveProvider)); }).catch(() => undefined);
+    void fetch("/api/capacity/resources").then(async (response) => response.ok ? (await response.json() as { resources?: ProductionResource[] }).resources : undefined)
+      .then((next) => { if (active && next) setResources(next.filter((item) => item.active).sort((left, right) => left.displayOrder - right.displayOrder || left.name.localeCompare(right.name, "es"))); }).catch(() => undefined);
+    return () => { active = false; };
+  }, []);
+
+  const lines = products.filter((product) => picked.includes(product.id));
+  const totalUnits = lines.reduce((sum, product) => sum + (targets[product.id] ?? 0), 0);
+  const needsProvider = movementType === "supplier_receipt";
+  // En producción interna se elige quién la hizo entre los recursos de producción (/recursos).
+  const needsResource = movementType === "internal_production";
+  const resource = resources.find((item) => String(item.id) === resourceId);
+  const resourceGroups = resourceTypeLabels.map(([type, label]) => ({ label, items: resources.filter((item) => item.resourceType === type) })).filter((group) => group.items.length);
+  const ready = lines.length > 0 && lines.every((product) => (targets[product.id] ?? 0) > 0) && (!needsProvider || Boolean(providerId)) && (!needsResource || Boolean(resource)) && Boolean(occurredAt);
+  const providerGroups = [...new Set([...providerTypeOrder, ...providerOptions.map((provider) => provider.type)])]
+    .map((type) => ({ type, items: providerOptions.filter((provider) => provider.type === type).sort((left, right) => left.name.localeCompare(right.name, "es")) }))
+    .filter((group) => group.items.length);
+  const remove = (id: string) => { setPicked((current) => current.filter((item) => item !== id)); setTargets((current) => { const next = { ...current }; delete next[id]; return next; }); };
+
+  const submit = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    if (!ready) return;
+    setSaving(true); setError("");
+    const saved: string[] = [];
+    for (const product of lines) {
+      const response = await fetch("/api/stock/movements/receipts", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({
+        productId: product.id,
+        // Un producto que no lleva HT entra siempre como listo.
+        stockState,
+        quantity: targets[product.id], movementType, providerId: needsProvider ? providerId : needsResource ? resource?.providerId : undefined,
+        occurredAt: new Date(occurredAt).toISOString(), responsible: responsible || "Sin usuario", note: needsResource && resource ? [`Producido por ${resource.name}`, note.trim()].filter(Boolean).join(". ") : note,
+      }) }).catch(() => null);
+      const payload = response ? await response.json().catch(() => ({})) as { error?: string } : {};
+      if (!response?.ok) {
+        // Lo ya registrado sale de la lista para que reintentar no lo duplique.
+        saved.forEach(remove);
+        setSaving(false);
+        const message = payload.error ?? "No se pudo registrar la entrada.";
+        return setError(saved.length ? `Se registraron ${saved.length} de ${lines.length} productos. Falló ${canonicalProductName(product.stockName ?? product.id)}: ${message}` : message);
+      }
+      saved.push(product.id);
+    }
+    setSaving(false);
+    onSaved();
+  };
+
+  const description = lines.length ? `${lines.length} ${lines.length === 1 ? "producto" : "productos"} · ${number.format(totalUnits)} unidades · se suman al stock` : "Suma unidades al stock; cada movimiento queda registrado y no se edita.";
+  return <ModalShell title="Registrar entrada de stock" description={description} className="plan-wizard-modal stock-entry-modal" onClose={onClose} dirty={totalUnits > 0 && !saving}>
+    <form onSubmit={submit}>
+      <div className="wizard-layout single">
+        <div className="wizard-main stock-entry-main">
+          <StockProductPicker products={products} levels={levels} picked={picked} targets={targets} onAdd={(product) => setPicked((current) => current.includes(product.id) ? current : [...current, product.id])} onRemove={remove} onTarget={(id, quantity) => setTargets((current) => ({ ...current, [id]: quantity }))} title="¿Qué productos entran?" quantityLabel="Cantidad" idPrefix="stock-entry" />
+          <section className="wizard-section" aria-labelledby="stock-entry-data-title">
+            <header><div><h3 id="stock-entry-data-title">Datos de la entrada</h3></div></header>
+            <div className="stock-action-form">
+              <label>Origen<select value={movementType} onChange={(event) => setMovementType(event.target.value as typeof movementType)}>{entryOrigins.map((origin) => <option key={origin.value} value={origin.value}>{origin.label}</option>)}</select></label>
+              <label>Estado<select value={stockState} onChange={(event) => setStockState(event.target.value as typeof stockState)}><option value="pending_treatment">Sin HT</option><option value="ready">Con HT</option></select></label>
+              {needsResource && <label>Producido por<select value={resourceId} required onChange={(event) => setResourceId(event.target.value)}><option value="" disabled>Seleccionar</option>{resourceGroups.map((group) => <optgroup key={group.label} label={group.label}>{group.items.map((item) => <option key={item.id} value={String(item.id)}>{item.name}</option>)}</optgroup>)}</select></label>}
+              {needsProvider && <label>Proveedor<select value={providerId} required onChange={(event) => setProviderId(event.target.value)}><option value="" disabled>Seleccionar</option>{providerGroups.map((group) => <optgroup key={group.type} label={group.type}>{group.items.map((provider) => <option key={provider.id} value={provider.id}>{provider.name}</option>)}</optgroup>)}</select></label>}
+              <label>Momento<input type="datetime-local" value={occurredAt} required onChange={(event) => setOccurredAt(event.target.value)} /></label>
+              <label>Responsable<input value={responsible || "Sin usuario"} readOnly aria-readonly="true" className="stock-entry-responsible" title="Es el usuario que inició sesión" /></label>
+              <label className="field-wide">Observación<textarea rows={2} value={note} onChange={(event) => setNote(event.target.value)} /></label>
+            </div>
+            <FieldError id="stock-entry-error">{error}</FieldError>
+          </section>
+        </div>
+      </div>
+      <div className="modal-actions wizard-actions">
+        <button type="button" className="secondary-button" onClick={onClose}>Cancelar</button>
+        <AsyncButton type="submit" className="primary-button" loading={saving} disabled={!ready}>Registrar entrada</AsyncButton>
+      </div>
+    </form>
+  </ModalShell>;
 }
 
 function StockDetailModal({ row, onClose, onChanged }: { row: StockSummaryRow; onClose: () => void; onChanged: () => void }) {
@@ -107,7 +207,7 @@ function StockDetailModal({ row, onClose, onChanged }: { row: StockSummaryRow; o
           <details className="stock-detail-section">
             <summary><span><strong>Movimientos</strong><small>{detail.movements.length} movimientos recientes</small></span><ChevronRight size={18} aria-hidden="true" /></summary>
             <div className="stock-detail-section-body stock-movement-list">
-              {detail.movements.map((movement) => <article key={movement.id}><i className={movement.quantity > 0 ? "positive" : "negative"}>{movement.quantity > 0 ? "+" : "−"}</i><div><strong>{movementCopy[movement.movementType] ?? movement.movementType}</strong><small>{stockStateLabel(movement.stockState, row.product.requiresTreatment !== false)}, {dateTime.format(new Date(movement.performedAt))}</small><span>{movement.responsible}{movement.remittance ? `, Remito ${movement.remittance}` : ""}</span>{movement.note && <p>{movement.note}</p>}</div><b>{movement.quantity > 0 ? "+" : ""}{number.format(movement.quantity)}</b>{["internal_production", "supplier_receipt", "return", "waste", "adjustment"].includes(movement.movementType) && !movement.correctionOfMovementId && <button type="button" title="Revertir movimiento" aria-label={`Revertir movimiento ${movement.id}`} disabled={reversing === String(movement.id)} onClick={() => void reverse(movement.id)}><RotateCcw size={14} /></button>}</article>)}
+              {detail.movements.map((movement) => <article key={movement.id}><i className={movement.quantity > 0 ? "positive" : "negative"}>{movement.quantity > 0 ? "+" : "−"}</i><div><strong>{movementCopy[movement.movementType] ?? movement.movementType}</strong><small>{stockStateLabel(movement.stockState)}, {dateTime.format(new Date(movement.performedAt))}</small><span>{movement.responsible}{movement.remittance ? `, Remito ${movement.remittance}` : ""}</span>{movement.note && <p>{movement.note}</p>}</div><b>{movement.quantity > 0 ? "+" : ""}{number.format(movement.quantity)}</b>{["initial_stock", "internal_production", "supplier_receipt", "return", "waste", "adjustment"].includes(movement.movementType) && !movement.correctionOfMovementId && <button type="button" title="Revertir movimiento" aria-label={`Revertir movimiento ${movement.id}`} disabled={reversing === String(movement.id)} onClick={() => void reverse(movement.id)}><RotateCcw size={14} /></button>}</article>)}
             </div>
           </details>
         </div>
@@ -166,9 +266,8 @@ function StockByClient({ rows, loading, error }: { rows: StockSummaryRow[]; load
   const table = useMemo(() => {
     const grouped = new Map<string, ClientStockRow>();
     for (const row of rows) for (const entry of row.orderCommitments ?? []) {
-      const treated = row.product.requiresTreatment !== false;
-      const withHT = treated ? entry.ready : 0;
-      const withoutHT = treated ? entry.pending : entry.pending + entry.ready;
+      const withHT = entry.ready;
+      const withoutHT = entry.pending;
       if (withHT + withoutHT <= 0) continue;
       const key = `${entry.client}|${row.product.id}`;
       const current = grouped.get(key) ?? { key, client: entry.client, product: productName(row), code: row.product.code, references: [], withoutHT: 0, withHT: 0, total: 0 };
@@ -191,11 +290,11 @@ function StockByClient({ rows, loading, error }: { rows: StockSummaryRow[]; load
     <section className="module-surface stock-table-surface">
       {loading && !rows.length ? <LoadingState label="Cargando stock de clientes" rows={8} /> : visible.length ? <div className="stock-table-wrap">
         <table className="stock-table stock-clients-table">
-          <thead><tr><th scope="col">Cliente</th><th scope="col">Artículo</th><th scope="col">Código</th><th scope="col">Pedidos</th><th scope="col" className="num">Sin HT</th><th scope="col" className="num">Con HT</th><th scope="col" className="num">Total</th></tr></thead>
+          <thead><tr><th scope="col">Cliente</th><th scope="col">Código</th><th scope="col">Artículo</th><th scope="col">Pedidos</th><th scope="col" className="num">Sin HT</th><th scope="col" className="num">Con HT</th><th scope="col" className="num">Total</th></tr></thead>
           <tbody>{visible.map((row) => <tr key={row.key}>
             <td><strong>{row.client}</strong></td>
-            <td>{row.product}</td>
             <td>{row.code ?? "—"}</td>
+            <td>{row.product}</td>
             <td>{row.references.join(", ")}</td>
             <td className="stock-quantity">{number.format(row.withoutHT)}</td>
             <td className="stock-quantity">{number.format(row.withHT)}</td>
@@ -249,13 +348,13 @@ function StockInventory({ title, rows, providers, loading, error, onChanged, foc
       {loading && !rows.length ? <LoadingState label="Cargando stock" rows={8} /> : <div className="stock-table-wrap">
         <table className="stock-table" data-column-filters="off">
           <thead><tr>
-            {([["name", "Artículo", false], ["code", "Código", false], ["measure", "Medida", false]] as const).map(([key, label, numeric]) => <th key={key} scope="col" aria-sort={sort?.key === key ? (sort.direction === "asc" ? "ascending" : "descending") : undefined}><SortHeader label={label} sortKey={key} sort={sort} onSort={setSort} numeric={numeric} /></th>)}
+            {([["code", "Código", false], ["name", "Artículo", false], ["measure", "Medida", false]] as const).map(([key, label, numeric]) => <th key={key} scope="col" aria-sort={sort?.key === key ? (sort.direction === "asc" ? "ascending" : "descending") : undefined}><SortHeader label={label} sortKey={key} sort={sort} onSort={setSort} numeric={numeric} /></th>)}
             {stockPlantColumns.map(({ column, label }) => <th key={column} scope="col" aria-sort={sort?.key === column ? (sort.direction === "asc" ? "ascending" : "descending") : undefined}><SortHeader label={label} sortKey={column} sort={sort} onSort={setSort} numeric /></th>)}
             <th scope="col">Acciones</th>
           </tr></thead>
           <tbody>{visible.map((row) => <tr key={row.product.id}>
-            <td><button type="button" onClick={() => setSelectedId(row.product.id)}><strong>{productName(row)}</strong></button></td>
             <td>{row.product.code ?? "—"}</td>
+            <td><button type="button" onClick={() => setSelectedId(row.product.id)}><strong>{productName(row)}</strong></button></td>
             <td>{row.product.measure ?? "Sin medida"}</td>
             {stockPlantColumns.map(({ column, label }) => <td key={column} className={plant(row, column) > 0 ? "stock-quantity has-stock" : "stock-quantity"}>
               <button type="button" className="stock-quantity-link" aria-label={`${label}: ${number.format(plant(row, column))} unidades de ${productName(row)}. Ver a qué cliente está reservado`} onClick={() => setDestination({ productId: row.product.id, field: stockPlantField(row, column), label })}>{number.format(plant(row, column))}</button>

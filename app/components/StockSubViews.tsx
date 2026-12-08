@@ -8,7 +8,7 @@ import { LoadingState } from "./ui";
 const number = new Intl.NumberFormat("es-UY", { maximumFractionDigits: 1 });
 const dateTime = new Intl.DateTimeFormat("es-UY", { dateStyle: "short", timeStyle: "short", timeZone: "America/Montevideo" });
 const movementNames: Record<string, string> = {
-  internal_production: "Producción interna", supplier_receipt: "Recepción de proveedor",
+  initial_stock: "Stock inicial", internal_production: "Producción interna", supplier_receipt: "Recepción de proveedor",
   production_receipt: "Producción confirmada", treatment_out: "Sale a HT", treatment_in: "HT realizado",
   treatment_reversal_out: "Reversión de HT", treatment_reversal_in: "Retorno por reversión",
   dispatch: "Despacho", return: "Devolución", waste: "Merma", adjustment: "Ajuste", reversal: "Reversión",
@@ -29,7 +29,7 @@ function csvCell(value: string | number | undefined) {
 }
 
 /** Vista tipo planilla: todos los movimientos del período en una sola tabla, con filtros por columna y descarga. */
-function StockMovementsTable({ rows, revision }: { rows: StockSummaryRow[]; revision: number }) {
+function StockMovementsTable({ revision }: { rows?: StockSummaryRow[]; revision: number }) {
   const today = dayKey.format(new Date());
   const [from, setFrom] = useState(shiftDay(today, -30));
   const [to, setTo] = useState(today);
@@ -50,14 +50,13 @@ function StockMovementsTable({ rows, revision }: { rows: StockSummaryRow[]; revi
     return () => controller.abort();
   }, [from, to, key]);
   const current = result?.key === key ? result : null;
-  const requiresTreatment = useMemo(() => new Map(rows.map((row) => [row.product.id, row.product.requiresTreatment])), [rows]);
   const movements = current?.movements ?? [];
   const table = movements.map((movement) => ({
     movement,
     date: dateTime.format(new Date(movement.performedAt)),
     product: canonicalProductName(movement.productName),
     type: movementNames[movement.movementType] ?? movement.movementType,
-    state: stockStateLabel(movement.stockState, requiresTreatment.get(movement.productId) ?? true),
+    state: stockStateLabel(movement.stockState),
     party: movement.clientName ?? movement.providerName ?? "",
     reference: [movement.remittance ? `Remito ${movement.remittance}` : "", movement.sourceReference ?? ""].filter(Boolean).join(" · "),
   }));

@@ -89,7 +89,8 @@ export interface OrderLine {
   clientProductId?: number | string;
   quantity: number;
   preparation?: string;
-  requiresTreatment?: boolean;
+  /** Lleva HT: true sí, false no, null o ausente = a definir. Lo decide el pedido, no el producto. */
+  requiresTreatment?: boolean | null;
   treatedQuantity?: number;
   treatmentPendingQuantity?: number;
   readyReservedQuantity?: number;
@@ -191,7 +192,7 @@ export const orderOperationalStatusLabels: Record<OrderOperationalStatus, string
   cancelled: "Cancelado",
 };
 
-const lineRequiresHeat = (line: OrderLine) => Boolean(line.requiresTreatment) || /\bCon HT\b/i.test(line.product);
+const lineRequiresHeat = (line: OrderLine) => line.requiresTreatment === true;
 
 /** Palets del pedido repartidos por etapa. Cada palet cuenta una sola vez, en la etapa más avanzada que alcanzó. */
 export function getOrderPalletStages(order: OperationOrder) {

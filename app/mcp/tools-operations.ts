@@ -17,18 +17,20 @@ export function registerOperationTools(server: McpServer, context: ToolContext) 
       productos: z.array(z.object({
         clienteProductoId: identificador("ID de la relación cliente-producto (ver_cliente → productosParaPedido[].id)."),
         cantidad: cantidad("Unidades pedidas."),
+        llevaHT: z.enum(["si", "no", "a_definir"]).optional().describe("Si esta línea lleva HT. Si no se sabe todavía, a_definir (se puede cambiar después)."),
       })).min(1).describe("Líneas del pedido."),
       fechaPedido: fecha("Día en que el cliente hizo el pedido."),
       fechaEntrega: fecha("Día para el que se pide la entrega."),
       notas: z.string().optional().describe("Notas internas del pedido."),
       notaFechaEntrega: z.string().optional().describe("Aclaración sobre la fecha de entrega (por ejemplo, «antes del feriado»)."),
-      requiereHT: z.boolean().optional().describe("Marcar si el pedido requiere HT además del armado."),
+      requiereHT: z.boolean().optional().describe("Atajo: marca con HT todas las líneas que no digan llevaHT."),
     },
     request: (args) => ({
       method: "POST",
       path: "/api/orders",
       body: clean({
-        lines: args.productos.map((line) => ({ clientProductId: line.clienteProductoId, quantity: line.cantidad })),
+        lines: args.productos.map((line) => ({ clientProductId: line.clienteProductoId, quantity: line.cantidad,
+          requiresTreatment: line.llevaHT === "si" ? true : line.llevaHT === "no" ? false : line.llevaHT === "a_definir" ? null : args.requiereHT ? true : null })),
         orderDate: args.fechaPedido,
         plannedDate: args.fechaEntrega,
         notes: args.notas,

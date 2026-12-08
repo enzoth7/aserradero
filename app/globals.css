@@ -7522,3 +7522,27 @@ body { overflow-x: clip; }
 .access-hint { margin: 0; color: var(--muted); font-size: 12px; }
 /* En un área de solo lectura no se ofrecen los botones para crear o cargar (el servidor igual los rechaza). */
 .dashboard-main[data-readonly="true"] .primary-button:not(.modal-shell .primary-button) { display: none !important; }
+
+/* Registrar entrada de stock: misma pantalla de productos que «Producir para stock», con los datos del ingreso debajo. */
+.stock-entry-main { display: grid; gap: 22px; }
+.stock-entry-main > .wizard-section + .wizard-section { padding-top: 18px; border-top: 1px solid var(--line); }
+.stock-action-form input.stock-entry-responsible { background: var(--surface-soft); color: var(--muted); cursor: not-allowed; }
+
+/* Stock general y Pamer: mismos colores que Stock clientes (Sin HT amarillo, Con HT verde, Total azul).
+   El [data-kpi] genérico los pintaba de gris verdoso. */
+.stock-kpis [data-kpi="withoutHT"] { --kpi-border: #f6d58a; --kpi-fill: #ffedbf; --kpi-ink: #92400e; }
+.stock-kpis [data-kpi="withHT"] { --kpi-border: #a7e3c7; --kpi-fill: #d9f5e8; --kpi-ink: #166534; }
+.stock-kpis [data-kpi="total"] { --kpi-border: #bfdbfe; --kpi-fill: #dfedff; --kpi-ink: #1e40af; }
+.stock-kpis > button[data-kpi] { border-color: var(--kpi-border) !important; }
+
+/* Lleva HT por línea de pedido (sí / no / a definir) */
+.order-product-row.with-heat { grid-template-columns: minmax(0, 1fr) 108px 92px 92px 92px !important; }
+.order-product-row .order-product-heat select { width: 100%; min-height: 40px; }
+@media (max-width: 560px) { .order-product-row.with-heat { grid-template-columns: repeat(2, minmax(0, 1fr)) !important; } }
+.line-heat-select { min-height: 32px; padding: 0 8px; border: 1px solid var(--line); border-radius: var(--radius); background: #fff; font-size: 13px; font-weight: 600; }
+.line-heat-select.si, .line-heat-badge.si { border-color: #a7e3c7; background: #d9f5e8; color: #166534; }
+.line-heat-select.no, .line-heat-badge.no { border-color: #f6d58a; background: #ffedbf; color: #92400e; }
+.line-heat-select.definir, .line-heat-badge.definir { border-color: #cbd5e1; background: #f1f5f9; color: #475569; }
+.line-heat-badge { display: inline-flex; align-items: center; min-height: 24px; padding: 0 8px; border: 1px solid; border-radius: 999px; font-size: 12px; font-weight: 650; white-space: nowrap; }
+.ht-undefined-warning { margin: 0; padding: 10px 12px; border: 1px solid #f6d58a; border-radius: var(--radius); background: #fff7e0; color: #92400e; font-size: 13px; line-height: 1.4; }
+.ht-undefined-warning strong { color: #7c2d12; }

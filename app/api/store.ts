@@ -83,7 +83,8 @@ import {
 
 export type CreateOrderInput = {
   /** fromStock: unidades de la línea que salen del stock existente en lugar de producirse. */
-  lines: Array<{ clientProductId: number | string; quantity: number; fromStock?: number }>;
+  /** requiresTreatment: lleva HT (true), no (false) o a definir (null / ausente). */
+  lines: Array<{ clientProductId: number | string; quantity: number; fromStock?: number; requiresTreatment?: boolean | null }>;
   orderDate: string;
   plannedDate: string;
   deliveryDateNote?: string;
@@ -128,7 +129,7 @@ export type UpdateProductInput = {
 export type CreateProductInput = Omit<UpdateProductInput, "clientId"> & { clientIds?: string[] };
 export type CreateClientInput = { name: string; address?: string; department?: string };
 
-type DbLine = { id: string; product: string; product_id: string | null; client_product_id: number | null; quantity: number; requested_quantity?: number; preparation: string | null; position: number; stock_ready_quantity?: number | null; stock_pending_quantity?: number | null };
+type DbLine = { id: string; product: string; product_id: string | null; client_product_id: number | null; quantity: number; requested_quantity?: number; preparation: string | null; position: number; stock_ready_quantity?: number | null; stock_pending_quantity?: number | null; requires_treatment?: boolean | null };
 type DbOrder = {
   id: string;
   reference: string;
@@ -235,7 +236,7 @@ function seedMemoryPalletProductionRules(relation: ClientProduct) {
   }
 }
 const memoryStockMovements: StockMovement[] = [];
-const memoryStockReservations: Array<{ id: string; shipmentLineId: number | string; productId: string; quantity: number; status: "active" | "consumed" | "released" }> = [];
+const memoryStockReservations: Array<{ id: string; shipmentLineId: number | string; productId: string; quantity: number; status: "active" | "consumed" | "released"; stockState?: StockMovement["stockState"] }> = [];
 const memoryTreatmentBatches: TreatmentBatch[] = [];
 let memoryTreatmentId = 1;
 
@@ -324,7 +325,7 @@ function mapOrder(row: DbOrder): OperationOrder {
     dryingNote: row.drying_note ?? undefined,
     lines: [...(row.order_lines ?? [])]
       .sort((a, b) => a.position - b.position)
-      .map((line) => ({ id: line.id, product: canonicalProductName(line.product), productId: line.product_id ?? undefined, clientProductId: line.client_product_id ?? undefined, quantity: line.requested_quantity ?? line.quantity, preparation: line.preparation ?? undefined, requiresTreatment: requiresTreatmentFromLabel(line.product), stockReadyQuantity: line.stock_ready_quantity || undefined, stockPendingQuantity: line.stock_pending_quantity || undefined })),
+      .map((line) => ({ id: line.id, product: canonicalProductName(line.product), productId: line.product_id ?? undefined, clientProductId: line.client_product_id ?? undefined, quantity: line.requested_quantity ?? line.quantity, preparation: line.preparation ?? undefined, requiresTreatment: line.requires_treatment ?? null, stockReadyQuantity: line.stock_ready_quantity || undefined, stockPendingQuantity: line.stock_pending_quantity || undefined })),
   };
 }
 
@@ -845,6 +846,7 @@ export async function getClientProductOptions(clientId: string, activeOnly = tru
     code: item.product.code ?? item.code,
     clientAddress: detail.client.address,
     treatmentRequired: item.product.requiresTreatment,
+    habitualTreatment: item.product.attributes?.tratamiento?.trim() || undefined,
   }));
 }
 
@@ -1238,20 +1240,23 @@ export async function deleteOrder(id: string) {
 }
 
 /**
- * Reparte lo que sale de stock entre lo que ya no necesita HT (va a logística) y lo que todavía lo necesita (va al secadero).
- * Primero se usa lo disponible sin reservar; si se pide más de lo que hay, solo se advierte y el resto queda según el tipo de producto.
+ * Reparte lo que sale de stock según si la línea lleva HT.
+ * Con HT: primero lo que ya está Con HT (va a logística) y el resto sale Sin HT (va al secadero).
+ * Sin HT o a definir: sale solo de Sin HT, nunca de Con HT. Si se pide más de lo que hay, solo se advierte.
  */
-async function splitStockForLines(lines: Array<{ productId?: string; quantity: number; fromStock: number }>) {
+async function splitStockForLines(lines: Array<{ productId?: string; quantity: number; fromStock: number; requiresTreatment?: boolean | null }>) {
   if (!lines.some((line) => line.fromStock > 0)) return lines.map(() => ({ ready: 0, pending: 0 }));
-  const [summary, products] = await Promise.all([getStockSummary(), getProducts()]);
+  const summary = await getStockSummary();
   const readyLeft = new Map(summary.map((row) => [row.product.id, Math.max(row.available, 0)]));
   const pendingLeft = new Map(summary.map((row) => [row.product.id, Math.max(row.pending - Math.max(row.reserved - Math.max(row.ready - row.available, 0), 0), 0)]));
   return lines.map((line) => {
     if (!line.fromStock || !line.productId) return { ready: 0, pending: 0 };
-    const treated = products.find((product) => product.id === line.productId)?.requiresTreatment === true;
+    if (line.requiresTreatment !== true) {
+      pendingLeft.set(line.productId, (pendingLeft.get(line.productId) ?? 0) - line.fromStock);
+      return { ready: 0, pending: line.fromStock };
+    }
     const ready = Math.min(line.fromStock, readyLeft.get(line.productId) ?? 0);
     readyLeft.set(line.productId, (readyLeft.get(line.productId) ?? 0) - ready);
-    if (!treated) return { ready: line.fromStock, pending: 0 };
     const pending = line.fromStock - ready;
     pendingLeft.set(line.productId, (pendingLeft.get(line.productId) ?? 0) - pending);
     return { ready, pending };
@@ -1287,25 +1292,22 @@ export async function createOrder(input: CreateOrderInput) {
         order = await getDatabaseOrder(id) ?? order;
       }
     }
-    if (input.lines.some((line) => (line.fromStock ?? 0) > 0)) {
-      const created = order;
-      const split = await splitStockForLines(input.lines.map((line, index) => ({ productId: created.lines[index]?.productId, quantity: line.quantity, fromStock: line.fromStock ?? 0 })));
-      for (const [index, line] of created.lines.entries()) {
-        if (!split[index] || split[index].ready + split[index].pending === 0) continue;
-        await supabaseServerRequest(`/rest/v1/order_lines?id=eq.${encodeURIComponent(line.id)}`, { method: "PATCH",
-          body: JSON.stringify({ stock_ready_quantity: split[index].ready, stock_pending_quantity: split[index].pending }) });
-      }
-      if (allFromStock) await supabaseServerRequest(`/rest/v1/orders?id=eq.${encodeURIComponent(id)}`, { method: "PATCH", body: JSON.stringify({ production_defined: true }) });
-      order = await getDatabaseOrder(id) ?? order;
+    const created = order;
+    const split = await splitStockForLines(input.lines.map((line, index) => ({ productId: created.lines[index]?.productId, quantity: line.quantity, fromStock: line.fromStock ?? 0, requiresTreatment: line.requiresTreatment })));
+    for (const [index, line] of created.lines.entries()) {
+      const changes: Record<string, unknown> = { requires_treatment: typeof input.lines[index]?.requiresTreatment === "boolean" ? input.lines[index].requiresTreatment : null };
+      if (split[index] && split[index].ready + split[index].pending > 0) Object.assign(changes, { stock_ready_quantity: split[index].ready, stock_pending_quantity: split[index].pending });
+      await supabaseServerRequest(`/rest/v1/order_lines?id=eq.${encodeURIComponent(line.id)}`, { method: "PATCH", body: JSON.stringify(changes) });
     }
-    return order;
+    if (allFromStock && input.lines.some((line) => (line.fromStock ?? 0) > 0)) await supabaseServerRequest(`/rest/v1/orders?id=eq.${encodeURIComponent(id)}`, { method: "PATCH", body: JSON.stringify({ production_defined: true }) });
+    return await getDatabaseOrder(id) ?? order;
   }
 
   const selected = input.lines.map((line) => ({ line, relation: memoryClientProducts.find((item) => String(item.id) === String(line.clientProductId)) }));
   const client = memoryClients.find((item) => item.id === selected[0]?.relation?.clientId);
   if (!client || !client.active || selected.some(({ relation }) => !relation || relation.clientId !== client.id || !relation.active || !clientProductReady(relation))) throw new Error("Los productos deben estar activos y pertenecer al mismo cliente.");
   const requested = input.lines.reduce((sum, line) => sum + line.quantity, 0);
-  const resolvedLines = selected.map(({ line, relation }, index) => ({ id: "", product: productLabel(relation!.product, relation!.operationalName), productId: relation!.productId, clientProductId: relation!.id, quantity: line.quantity, requiresTreatment: relation!.product.requiresTreatment, index }));
+  const resolvedLines = selected.map(({ line, relation }, index) => ({ id: "", product: productLabel(relation!.product, relation!.operationalName), productId: relation!.productId, clientProductId: relation!.id, quantity: line.quantity, requiresTreatment: typeof line.requiresTreatment === "boolean" ? line.requiresTreatment : null, index }));
   const resolvedProduct = resolvedLines.map((line) => line.product).join(" · ");
 
   const id = `pedido-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
@@ -1342,7 +1344,7 @@ export async function createOrder(input: CreateOrderInput) {
     lines: resolvedLines.map((line) => ({ ...line, id: `${id}-${line.index + 1}`, productionAllocations: [] })),
     source: "Alta desde dashboard",
   };
-  const split = await splitStockForLines(resolvedLines.map((line, index) => ({ productId: line.productId, quantity: line.quantity, fromStock: input.lines[index].fromStock ?? 0 })));
+  const split = await splitStockForLines(resolvedLines.map((line, index) => ({ productId: line.productId, quantity: line.quantity, fromStock: input.lines[index].fromStock ?? 0, requiresTreatment: line.requiresTreatment })));
   order.lines.forEach((line, index) => {
     if (split[index].ready) line.stockReadyQuantity = split[index].ready;
     if (split[index].pending) line.stockPendingQuantity = split[index].pending;
@@ -1457,6 +1459,26 @@ function refreshMemoryOrder(order: OperationOrder) {
   if (next) { order.plannedDate = next.plannedDate; order.dateLabel = formatPlannedDate(next.plannedDate); }
 }
 
+const heatText = (value: boolean | null | undefined) => value === true ? "Sí" : value === false ? "No" : "A definir";
+
+/** Lleva HT de una línea: true sí, false no, null a definir. Devuelve el pedido actualizado. */
+export async function setOrderLineTreatment(orderLineId: string, requiresTreatment: boolean | null) {
+  if (!useMemoryStore) {
+    const current = (await getOrders()).find((item) => item.lines.some((line) => line.id === orderLineId));
+    if (!current) return null;
+    await supabaseServerRequest(`/rest/v1/order_lines?id=eq.${encodeURIComponent(orderLineId)}`, { method: "PATCH", body: JSON.stringify({ requires_treatment: requiresTreatment }) });
+    return await getDatabaseOrder(current.id) ?? null;
+  }
+  const order = memoryOrders.find((item) => item.lines.some((line) => line.id === orderLineId));
+  const line = order?.lines.find((item) => item.id === orderLineId);
+  if (!order || !line) return null;
+  const from = heatText(line.requiresTreatment);
+  line.requiresTreatment = requiresTreatment;
+  const to = heatText(requiresTreatment);
+  if (from !== to) memoryHistory.set(order.id, [{ id: `ht-${crypto.randomUUID()}`, changedAt: new Intl.DateTimeFormat("es-UY", { dateStyle: "short", timeStyle: "short" }).format(new Date()), kind: "cambio", note: `${line.product}: lleva HT`, changes: [{ field: "Lleva HT", from, to }] }, ...(memoryHistory.get(order.id) ?? [])]);
+  return order;
+}
+
 export async function replaceProductionAllocations(orderLineId: string, allocations: AllocationInput[]) {
   if (!useMemoryStore) {
     const currentOrder = (await getOrders()).find((item) => item.lines.some((line) => line.id === orderLineId));
@@ -1527,6 +1549,18 @@ export async function updatePlannedShipment(shipmentId: number | string, input: 
   refreshMemoryOrder(order); return shipment;
 }
 
+/** De qué estado de stock sale una línea: con HT, de Con HT; sin HT o a definir, de Sin HT. */
+function memoryLineStockState(line: { requiresTreatment?: boolean | null }): StockMovement["stockState"] {
+  return line.requiresTreatment === true ? "ready" : "pending_treatment";
+}
+
+/** Sin HT que se puede reservar: el saldo Sin HT menos lo ya reservado en otros viajes. */
+function memoryPendingReservable(productId: string, wanted: number, stock?: StockSummaryRow) {
+  const reserved = memoryStockReservations.filter((item) => item.productId === productId && item.status === "active" && item.stockState === "pending_treatment")
+    .reduce((sum, item) => sum + item.quantity, 0);
+  return Math.min(Math.max((stock?.pending ?? 0) - reserved, 0), wanted);
+}
+
 export async function transitionShipment(shipmentId: number | string, input: { nextStatus: ShipmentStatus; remittance?: string; sharedRemittanceReason?: string; deliveredLines?: Array<{ shipmentLineId: number | string; deliveredQuantity: number }>; loadedLines?: Array<{ shipmentLineId: number | string; loadedQuantity: number }>; responsible?: string }) {
   if (!useMemoryStore) {
     await supabaseServerRequest<boolean>("/rest/v1/rpc/transition_shipment_v3", { method: "POST", body: JSON.stringify({ p_shipment_id: Number(shipmentId), p_next_status: input.nextStatus, p_remittance: input.remittance?.trim() || null, p_shared_remittance_reason: input.sharedRemittanceReason?.trim() || null, p_delivered_lines: input.deliveredLines ?? [], p_loaded_lines: input.loadedLines ?? null, p_responsible: input.responsible?.trim() || "Operación" }) });
@@ -1547,11 +1581,12 @@ export async function transitionShipment(shipmentId: number | string, input: { n
       const ownClaim = orderStockReservations([order], memoryProducts).get(orderLine.productId)?.ready ?? 0;
       const ownReserved = order.lines.filter((item) => item.productId === orderLine.productId)
         .reduce((sum, item) => sum + (item.readyReservedQuantity ?? 0), 0);
-      const activeReserved = memoryStockReservations.filter((item) => item.productId === orderLine.productId && item.status === "active")
+      const activeReserved = memoryStockReservations.filter((item) => item.productId === orderLine.productId && item.status === "active" && (item.stockState ?? "ready") === "ready")
         .reduce((sum, item) => sum + item.quantity, 0);
-      const quantity = Math.min(Math.max((stock?.available ?? 0) + ownClaim - ownReserved, 0),
+      const lineState = memoryLineStockState(orderLine);
+      const quantity = lineState === "pending_treatment" ? memoryPendingReservable(orderLine.productId, shipmentLine.plannedQuantity, stock) : Math.min(Math.max((stock?.available ?? 0) + ownClaim - ownReserved, 0),
         Math.max((stock?.ready ?? 0) - activeReserved, 0), shipmentLine.plannedQuantity);
-      if (quantity > 0) memoryStockReservations.push({ id: `reservation-${crypto.randomUUID()}`, shipmentLineId: shipmentLine.id, productId: orderLine.productId, quantity, status: "active" });
+      if (quantity > 0) memoryStockReservations.push({ id: `reservation-${crypto.randomUUID()}`, shipmentLineId: shipmentLine.id, productId: orderLine.productId, quantity, status: "active", stockState: lineState });
       orderLine.readyReservedQuantity = (orderLine.readyReservedQuantity ?? 0) + quantity;
     }
   }
@@ -1570,12 +1605,13 @@ export async function transitionShipment(shipmentId: number | string, input: { n
       const ownClaim = orderStockReservations([order], memoryProducts).get(orderLine.productId)?.ready ?? 0;
       const ownReserved = order.lines.filter((item) => item.productId === orderLine.productId)
         .reduce((sum, item) => sum + (item.readyReservedQuantity ?? 0), 0);
-      const activeReserved = memoryStockReservations.filter((item) => item.productId === orderLine.productId && item.status === "active")
+      const activeReserved = memoryStockReservations.filter((item) => item.productId === orderLine.productId && item.status === "active" && (item.stockState ?? "ready") === "ready")
         .reduce((sum, item) => sum + item.quantity, 0);
-      const reserved = Math.min(Math.max((stock?.available ?? 0) + ownClaim - ownReserved, 0),
+      const lineState = memoryLineStockState(orderLine);
+      const reserved = lineState === "pending_treatment" ? memoryPendingReservable(orderLine.productId, loaded, stock) : Math.min(Math.max((stock?.available ?? 0) + ownClaim - ownReserved, 0),
         Math.max((stock?.ready ?? 0) - activeReserved, 0), loaded);
       if (reserved > 0) memoryStockReservations.push({ id: `reservation-${crypto.randomUUID()}`, shipmentLineId: shipmentLine.id,
-        productId: orderLine.productId, quantity: reserved, status: "active" });
+        productId: orderLine.productId, quantity: reserved, status: "active", stockState: lineState });
       orderLine.readyReservedQuantity = (orderLine.readyReservedQuantity ?? 0) + reserved;
     }
   }
@@ -1593,7 +1629,7 @@ export async function transitionShipment(shipmentId: number | string, input: { n
     const actual = shipmentLine.loadedQuantity ?? shipmentLine.plannedQuantity;
     if (actual === 0) continue;
     const now = new Date().toISOString();
-    memoryStockMovements.push({ id: `movement-${memoryTreatmentId++}`, productId: orderLine.productId, stockState: "ready", quantity: -actual, movementType: "dispatch", orderLineId: orderLine.id, shipmentLineId: shipmentLine.id, remittance, transformationId: crypto.randomUUID(), performedAt: now, responsible: input.responsible?.trim() || "Operación", note: `Despacho de viaje ${shipment.id}`, createdAt: now });
+    memoryStockMovements.push({ id: `movement-${memoryTreatmentId++}`, productId: orderLine.productId, stockState: memoryLineStockState(orderLine), quantity: -actual, movementType: "dispatch", orderLineId: orderLine.id, shipmentLineId: shipmentLine.id, remittance, transformationId: crypto.randomUUID(), performedAt: now, responsible: input.responsible?.trim() || "Operación", note: `Despacho de viaje ${shipment.id}`, createdAt: now });
     if (reservation) { reservation.status = "consumed"; orderLine.readyReservedQuantity = Math.max((orderLine.readyReservedQuantity ?? 0) - reservation.quantity, 0); }
   }
   if (input.nextStatus === "delivered") for (const delivered of input.deliveredLines ?? []) { const line = shipment.lines.find((item) => String(item.id) === String(delivered.shipmentLineId)); if (!line || !Number.isInteger(delivered.deliveredQuantity) || delivered.deliveredQuantity < 0 || delivered.deliveredQuantity > (line.loadedQuantity ?? line.plannedQuantity)) throw new Error("Cantidad entregada inválida."); line.deliveredQuantity = delivered.deliveredQuantity; }
@@ -2263,7 +2299,7 @@ export async function completeProductionAllocation(id: number | string, actualQu
     memoryStockMovements.push({
       id: `movement-${memoryTreatmentId++}`,
       productId: product.id,
-      stockState: product.requiresTreatment ? "pending_treatment" : "ready",
+      stockState: "pending_treatment",
       quantity: actualQuantity,
       movementType: "production_receipt",
       productionAllocationId: id,
@@ -2300,7 +2336,7 @@ export async function recordProductionResult(id: number | string, actualQuantity
     if (!product) throw new Error("Producto no encontrado.");
     const now = new Date().toISOString();
     if (actualQuantity > 0) memoryStockMovements.push({ id: `movement-${memoryTreatmentId++}`, productId: product.id,
-      stockState: product.requiresTreatment ? "pending_treatment" : "ready", quantity: actualQuantity, movementType: "production_receipt",
+      stockState: "pending_treatment", quantity: actualQuantity, movementType: "production_receipt",
       productionAllocationId: id, transformationId: crypto.randomUUID(), performedAt: new Date(`${actualDate}T12:00:00-03:00`).toISOString(),
       responsible: "Producción", note: note?.trim() || "Producción para stock", createdAt: now });
     Object.assign(stock, { actualQuantity, actualDate, resultDestination: actualQuantity ? "stock" : undefined, completedAt: now, completionNote: note?.trim() || undefined, status: "completed", updatedAt: now });
@@ -2314,7 +2350,7 @@ export async function recordProductionResult(id: number | string, actualQuantity
   const now = new Date().toISOString();
   if (actualQuantity > 0) memoryStockMovements.push({
     id: `movement-${memoryTreatmentId++}`, productId: product.id,
-    stockState: product.requiresTreatment ? "pending_treatment" : "ready",
+    stockState: "pending_treatment",
     quantity: actualQuantity, movementType: "production_receipt", productionAllocationId: id,
     orderLineId: destination === "client" ? found.line.id : undefined,
     clientId: destination === "client" ? found.order.clientId : undefined,
@@ -2474,7 +2510,6 @@ export async function recordTreatmentNotPerformed(input: TreatmentNotPerformed) 
   if (!order?.dryingStartDate || !line || isOrderClosed(order) || input.date < order.dryingStartDate || input.date > (order.dryingEndDate ?? order.dryingStartDate)) {
     throw new Error("El lote ya no está programado para esa fecha.");
   }
-  if (!line.requiresTreatment && !(await getProducts()).some((product) => product.id === line.productId && product.requiresTreatment)) throw new Error("El producto no requiere HT.");
   const existing = await getTreatmentNotPerformed(input.date, addDays(input.date, 1));
   if (existing.some((result) => result.orderLineId === input.orderLineId)) return;
   // A missed operation is an incident on the order, with no treatment batch or stock movement.
@@ -2504,7 +2539,7 @@ export async function getTreatmentOptions(): Promise<TreatmentProductOption[]> {
     }
     return { productId: relation.productId, destinations };
   }));
-  return products.filter((product) => product.requiresTreatment).map((product) => {
+  return products.filter((product) => product.stockActive !== false).map((product) => {
     const balance = balances.get(product.id) ?? { pending: 0, ready: 0 };
     return {
       product,
@@ -2539,7 +2574,7 @@ export async function recordTreatmentBatch(input: CreateTreatmentBatchInput): Pr
     }) });
   }
   const product = memoryProducts.find((item) => item.id === input.productId);
-  if (!product || !product.requiresTreatment) throw new Error("El producto no requiere HT.");
+  if (!product) throw new Error("Producto no encontrado.");
   if (!Number.isInteger(input.quantity) || input.quantity <= 0) throw new Error("La cantidad debe ser mayor a cero.");
   if (!input.responsible.trim()) throw new Error("Indique quién realizó el HT.");
   let relation = input.clientProductId === undefined ? undefined : memoryClientProducts.find((item) => String(item.id) === String(input.clientProductId));
@@ -2630,10 +2665,10 @@ export async function getStockSummary(includeOrderCommitments = false): Promise<
     const orderReservations = orderStockReservations(memoryOrders, products);
     const rows = products.map<StockSummaryRow>((product) => {
       const balance = balances.get(product.id) ?? { pending: 0, ready: 0 };
-      const shipmentReserved = memoryStockReservations.filter((item) => item.productId === product.id && item.status === "active").reduce((sum, item) => sum + item.quantity, 0);
+      const shipmentReserved = memoryStockReservations.filter((item) => item.productId === product.id && item.status === "active" && (item.stockState ?? "ready") === "ready").reduce((sum, item) => sum + item.quantity, 0);
       const assigned = orderReservations.get(product.id) ?? { pending: 0, ready: 0, orders: [] };
       const readyReserved = Math.min(Math.max(balance.ready, 0), Math.max(shipmentReserved, assigned.ready));
-      const pendingReserved = Math.min(balance.pending, assigned.pending);
+      const pendingReserved = Math.min(Math.max(balance.pending, 0), assigned.pending);
       const reserved = readyReserved + pendingReserved;
       const available = Math.max(balance.ready - readyReserved, 0);
       return { product, pending: balance.pending, ready: balance.ready, reserved, available, physical: balance.pending + balance.ready, ...(includeOrderCommitments ? { orderCommitments: assigned.orders } : {}) };
@@ -2657,7 +2692,7 @@ export async function getStockSummary(includeOrderCommitments = false): Promise<
     }))).sort((a, b) => a.date.localeCompare(b.date));
     const assigned = orderReservations.get(row.product_id) ?? { pending: 0, ready: 0, orders: [] };
     const readyReserved = Math.min(Math.max(row.ready_quantity, 0), Math.max(row.reserved_quantity, assigned.ready));
-    const pendingReserved = Math.min(row.pending_quantity, assigned.pending);
+    const pendingReserved = Math.min(Math.max(row.pending_quantity, 0), assigned.pending);
     const available = Math.max(row.ready_quantity - readyReserved, 0);
     return {
       product: productMap.get(row.product_id) ?? { id: row.product_id, kind: "Pallet", requiresTreatment: false, stockName: row.product_id },
@@ -2693,7 +2728,7 @@ export async function getStockDetail(productId: string): Promise<StockDetail | n
   return { summary, movements: movementRows.map(mapStockMovement) };
 }
 
-export async function recordStockReceipt(input: { productId: string; stockState: StockMovement["stockState"]; quantity: number; movementType: "internal_production" | "supplier_receipt" | "return"; providerId?: string; sourceReference?: string; occurredAt: string; responsible: string; note?: string }) {
+export async function recordStockReceipt(input: { productId: string; stockState: StockMovement["stockState"]; quantity: number; movementType: "initial_stock" | "internal_production" | "supplier_receipt" | "return"; providerId?: string; sourceReference?: string; occurredAt: string; responsible: string; note?: string }) {
   if (!useMemoryStore) return supabaseServerRequest<number>("/rest/v1/rpc/record_stock_receipt_v1", { method: "POST", body: JSON.stringify({ p_product_id: input.productId, p_stock_state: input.stockState, p_quantity: input.quantity, p_movement_type: input.movementType, p_provider_id: input.providerId ?? null, p_source_reference: input.sourceReference?.trim() || null, p_occurred_at: input.occurredAt, p_responsible: input.responsible.trim(), p_note: input.note?.trim() || null }) });
   if (!Number.isInteger(input.quantity) || input.quantity <= 0 || !input.responsible.trim()) throw new Error("Cantidad y responsable son obligatorios.");
   if (!memoryProducts.some((product) => product.id === input.productId)) throw new Error("Producto no encontrado.");

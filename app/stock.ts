@@ -73,7 +73,7 @@ export type StockDetail = {
   movements: StockMovement[];
 };
 
-/** Columnas de stock como las cuenta planta: sin HT, con HT y total. Un producto que no lleva HT siempre está sin HT. */
+/** Columnas de stock como las cuenta planta: sin HT, con HT y total. El HT es el estado de cada unidad, no del producto. */
 export type StockPlantColumn = "withoutHT" | "withHT" | "total";
 export const stockPlantColumns: ReadonlyArray<{ column: StockPlantColumn; label: string }> = [
   { column: "withoutHT", label: "Sin HT" },
@@ -82,32 +82,30 @@ export const stockPlantColumns: ReadonlyArray<{ column: StockPlantColumn; label:
 ];
 export function stockPlantQuantity(row: Pick<StockSummaryRow, "product" | "pending" | "ready" | "physical">, column: StockPlantColumn) {
   if (column === "total") return row.physical;
-  const treated = row.product.requiresTreatment !== false;
-  if (column === "withHT") return treated ? row.ready : 0;
-  return treated ? row.pending : row.pending + row.ready;
+  return column === "withHT" ? row.ready : row.pending;
 }
 /** Saldo del libro que explica cada columna, para ver a qué cliente está comprometido. */
-export function stockPlantField(row: Pick<StockSummaryRow, "product">, column: StockPlantColumn): StockQuantityField {
+export function stockPlantField(_row: Pick<StockSummaryRow, "product">, column: StockPlantColumn): StockQuantityField {
   if (column === "total") return "physical";
-  if (column === "withHT") return "ready";
-  return row.product.requiresTreatment !== false ? "pending" : "ready";
+  return column === "withHT" ? "ready" : "pending";
 }
 
 export function movementStateLabel(state: StockState) {
   return state === "pending_treatment" ? "Pendiente de HT" : "Listo";
 }
 
-/** Planta cuenta el stock como sin HT o con HT: un producto que no lleva HT siempre está sin HT. */
-export function stockStateLabel(state: StockState, requiresTreatment: boolean) {
-  return state === "ready" && requiresTreatment ? "Con HT" : "Sin HT";
+/** Cada unidad está sin HT o con HT, sea cual sea el producto. */
+export function stockStateLabel(state: StockState) {
+  return state === "ready" ? "Con HT" : "Sin HT";
 }
 
 export function balanceAfterMovement(current: number, movement: Pick<StockMovement, "quantity">) {
   return current + movement.quantity;
 }
 
-export function orderStockReservations(orders: OperationOrder[], products: Product[]) {
-  const productMap = new Map(products.map((product) => [product.id, product]));
+// El segundo parámetro queda por compatibilidad: lo que define el HT es cada línea, no el producto.
+// eslint-disable-next-line @typescript-eslint/no-unused-vars
+export function orderStockReservations(orders: OperationOrder[], products?: Product[]) {
   const reserved = new Map<string, { pending: number; ready: number; orders: StockOrderCommitment[] }>();
   for (const order of orders.filter((item) => getOrderOperationalStatus(item) !== "cancelled")) for (const line of order.lines) {
     if (!line.productId) continue;
@@ -119,10 +117,12 @@ export function orderStockReservations(orders: OperationOrder[], products: Produ
     const delivered = shipmentLines.reduce((sum, { item }) => sum + item.deliveredQuantity, 0);
     const shipped = shipmentLines.reduce((sum, { item, dispatched }) => sum + (dispatched ? item.loadedQuantity ?? item.plannedQuantity : item.deliveredQuantity), 0);
     const openQuantity = Math.max(line.quantity - delivered, 0);
-    const requiresTreatment = productMap.get(line.productId)?.requiresTreatment === true;
-    const readyForOrder = requiresTreatment ? treated : producedForOrder + stockReady;
-    const ready = Math.min(openQuantity, Math.max(readyForOrder - shipped, line.readyReservedQuantity ?? 0, 0));
-    const pending = Math.min(Math.max(openQuantity - ready, 0), requiresTreatment ? Math.max(producedForOrder + stockReady - treated, 0) : 0);
+    // La línea dice si lleva HT. Con HT, lo tratado está en Con HT y el resto en Sin HT; sin HT o a definir, todo está en Sin HT.
+    const withHT = line.requiresTreatment === true;
+    const ready = withHT ? Math.min(openQuantity, Math.max(treated - shipped, line.readyReservedQuantity ?? 0, 0)) : 0;
+    const pending = withHT
+      ? Math.min(Math.max(openQuantity - ready, 0), Math.max(producedForOrder + stockReady - treated, 0))
+      : Math.min(openQuantity, Math.max(producedForOrder + stockReady - shipped, line.readyReservedQuantity ?? 0, 0));
     if (pending === 0 && ready === 0) continue;
     const current = reserved.get(line.productId) ?? { pending: 0, ready: 0, orders: [] };
     current.pending += pending;

@@ -7,10 +7,12 @@ export const parseDryingDay = (date: string) => new Date(`${date}T00:00:00Z`);
 export const shiftDryingDay = (date: string, days: number) =>
   new Date(parseDryingDay(date).valueOf() + days * dryingDayMs).toISOString().slice(0, 10);
 
-export function lineNeedsDrying(line: OrderLine, productsRequiringTreatment: Set<string>) {
+/** Solo pasan por el secadero las líneas marcadas «Lleva HT: sí». El segundo parámetro queda por compatibilidad. */
+// eslint-disable-next-line @typescript-eslint/no-unused-vars
+export function lineNeedsDrying(line: OrderLine, _productsRequiringTreatment?: Set<string>) {
   // Lo que salió de stock con HT ya está tratado: si cubre toda la línea, no pasa por el secadero.
   if (line.quantity - Math.max(line.stockReadyQuantity ?? 0, 0) <= 0) return false;
-  return Boolean(line.requiresTreatment || (line.productId && productsRequiringTreatment.has(line.productId)));
+  return line.requiresTreatment === true;
 }
 
 export function dryingOrderLines(order: OperationOrder, products: Product[], productsRequiringTreatment: Set<string>) {

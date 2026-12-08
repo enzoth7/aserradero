@@ -14,11 +14,11 @@ export function registerAdminTools(server: McpServer, context: ToolContext) {
   apiTool(server, context, {
     name: "registrar_entrada_stock",
     title: "Registrar una entrada de stock",
-    description: "Suma unidades al stock: producción interna, recepción de un proveedor o devolución. Elegí si entran como pendientes de HT o listas.",
+    description: "Suma unidades al stock: stock inicial, producción interna, recepción de un proveedor o devolución. Elegí si entran como pendientes de HT o listas.",
     access: "write",
     input: {
       productoId: identificador("ID del producto."),
-      tipo: z.enum(["internal_production", "supplier_receipt", "return"]).describe("internal_production = producción propia; supplier_receipt = recepción de proveedor; return = devolución."),
+      tipo: z.enum(["initial_stock", "internal_production", "supplier_receipt", "return"]).describe("initial_stock = stock inicial (carga de lo que ya hay); internal_production = producción propia; supplier_receipt = recepción de proveedor; return = devolución."),
       estado: estadoStock,
       cantidad: z.number().int().positive(),
       momento: momento("Cuándo entró. Si se omite, ahora.").optional(),

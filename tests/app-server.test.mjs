@@ -608,7 +608,8 @@ test("identifica productos por niveles y rechaza repetidos", async () => {
   const product = (await created.json()).product;
   assert.deepEqual(product.attributes, full.attributes);
   assert.equal(product.requiresTreatment, true);
-  assert.equal(product.stockName, "Pallet · 120 x 100 · Mercosur · Liviano · N° 1 · Con HT");
+  // El tratamiento habitual se guarda como dato, pero no entra en el nombre.
+  assert.equal(product.stockName, "Pallet · 120 x 100 · Mercosur · Liviano · N° 1");
 
   // El tratamiento respeta el valor explícito de la planilla y no se infiere de otro nivel.
   const untreated = await post({ ...full, attributes: { ...full.attributes, identificacion: undefined, tratamiento: "Sin HT" }, code: "1003" });
@@ -643,7 +644,7 @@ test("identifica productos por niveles y rechaza repetidos", async () => {
   assert.match(logoProduct.stockName, /Crufi$/);
 
   // El tratamiento puede quedar vacío; los niveles inexistentes siguen rechazándose.
-  const withoutTreatment = await post({ kind: "Pallet", measure: "120 x 100", code: "1007" });
+  const withoutTreatment = await post({ kind: "Pallet", measure: "121 x 100", code: "1007" });
   assert.equal(withoutTreatment.status, 201);
   const withoutTreatmentProduct = (await withoutTreatment.json()).product;
   assert.equal(withoutTreatmentProduct.attributes.tratamiento, undefined);
@@ -669,7 +670,7 @@ test("bin y parrilla sólo aceptan los niveles de su hoja", async () => {
   const grate = await post({ kind: "Piso", measure: "132 x 105", attributes: { "corte-esquina": "Con corte", terminacion: "Rústico", tratamiento: "Sin HT" }, code: "1023" });
   assert.equal(grate.status, 201);
   const grateProduct = (await grate.json()).product;
-  assert.equal(grateProduct.stockName, "Parrilla · 132 x 105 · Con corte · Rústico · Sin HT");
+  assert.equal(grateProduct.stockName, "Parrilla · 132 x 105 · Con corte · Rústico");
   for (const level of ["modelo", "taco", "refuerzo", "identificacion", "logo-propio"]) {
     const rejected = await post({ kind: "Piso", measure: "132 x 105", attributes: { [level]: "x" }, code: "1024" });
     assert.equal(rejected.status, 400, level);
@@ -899,7 +900,9 @@ test("protege el stock asignado a un pedido al preparar viajes", async () => {
   assert.equal(loadedA.status, 200);
   assert.equal((await request(`/api/shipments/${tripA.id}/transition`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ nextStatus: "dispatched" }) })).status, 200);
   logistics = await (await request("/api/logistics/snapshot")).json();
-  assert.ok(logistics.stock.find((item) => item.productId === product.id).ready < 0);
+  // Lo producido entra Sin HT y la línea no lleva HT: el despacho descuenta de Sin HT, nunca de Con HT.
+  assert.ok(logistics.stock.find((item) => item.productId === product.id).pending < 0);
+  assert.equal(logistics.stock.find((item) => item.productId === product.id).ready, 0);
   assert.ok(logistics.stock.find((item) => item.productId === product.id).reserved >= 0);
 });
 

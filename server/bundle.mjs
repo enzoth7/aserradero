@@ -125,6 +125,7 @@ var init_permissions = __esm({
       [/^\/api\/orders\/[^/]+\/drying$/, "secadero"],
       [/^\/api\/orders(\/|$)/, "pedidos"],
       [/^\/api\/order-lines\/[^/]+\/production-allocations$/, "produccion"],
+      [/^\/api\/order-lines\/[^/]+$/, "pedidos"],
       [/^\/api\/(products|product-levels|clients|client-products|client-sites|client-product-assets|providers)(\/|$)/, "productos"],
       [/^\/api\/capacity\/(transport|trip-adjustments)$/, "logistica"],
       [/^\/api\/(capacity|production-allocations|stock-production)(\/|$)/, "produccion"],
@@ -568,6 +569,7 @@ var init_changes = __esm({
       rule("POST", "orders/:id/transport", "Asign\xF3 el transporte", "order"),
       rule("POST", "orders/:id/updates", (body) => updates[String(body.kind)] ?? "Registr\xF3 una novedad", "order"),
       rule("PUT", "order-lines/:id/production-allocations", "Cambi\xF3 el reparto de producci\xF3n"),
+      rule("PATCH", "order-lines/:id", "Defini\xF3 si la l\xEDnea lleva HT"),
       rule("POST", "production-allocations/:id/complete", "Complet\xF3 una producci\xF3n"),
       rule("POST", "production-allocations/:id/confirm", "Confirm\xF3 una producci\xF3n"),
       rule("PATCH", "production-allocations/:id/move", "Movi\xF3 una producci\xF3n de d\xEDa"),
@@ -987,7 +989,7 @@ var init_data = __esm({
       delivered: "Entregado",
       cancelled: "Cancelado"
     };
-    lineRequiresHeat = (line) => Boolean(line.requiresTreatment) || /\bCon HT\b/i.test(line.product);
+    lineRequiresHeat = (line) => line.requiresTreatment === true;
     providers = [
       { id: "blanc", name: "Blanc", type: "Aserradero", supplies: "Pallets y mercader\xEDa de terceros" },
       { id: "mirasol", name: "Mirasol", type: "Aserradero", supplies: "Pallets y mercader\xEDa de terceros" },
@@ -1548,11 +1550,14 @@ var init_capacity = __esm({
 function levelAppliesToKind(levelId, kind) {
   return kindLevelIds[kind]?.has(levelId) ?? true;
 }
-function canonicalProductName(value) {
+function legacyHeatNames(value) {
   return value.replace(/\bSin marcado\b/giu, "Sin HT").replace(/\bCon marcado\b/giu, "Con HT").replace(/\bMarcado\b/giu, "Con HT");
 }
+function canonicalProductName(value) {
+  return legacyHeatNames(value).replace(/\s*[·/]\s*(Con|Sin) HT\b/giu, "").replace(/^(Con|Sin) HT\s*[·/]\s*/iu, "").trim();
+}
 function productHeatTreatmentLabel(value) {
-  const name = canonicalProductName(value);
+  const name = legacyHeatNames(value);
   if (/\bSin HT\b/iu.test(name)) return "Sin HT";
   if (/\bCon HT\b/iu.test(name)) return "Con HT";
   return "";
@@ -1586,15 +1591,14 @@ function levelValue(product, levelId) {
 function buildProductName(product, levels = defaultProductLevels, options = {}) {
   const parts = [kindNames[product.kind], product.measure?.trim()];
   for (const level of levels) {
-    if (level.id === MEASURE_LEVEL) continue;
+    if (level.id === MEASURE_LEVEL || level.id === TREATMENT_LEVEL) continue;
     parts.push(level.id === TREATMENT_LEVEL && options.fallbackHeat === false ? product.attributes?.[TREATMENT_LEVEL]?.trim() : levelValue(product, level.id));
   }
   return parts.filter(Boolean).join(" \xB7 ");
 }
 function productKey(product) {
   const attributes = cleanAttributes(product.attributes);
-  const treatment = treatmentOf(product);
-  if (treatment) attributes[TREATMENT_LEVEL] = treatment;
+  delete attributes[TREATMENT_LEVEL];
   const pairs = Object.entries(attributes).sort(([left], [right]) => left < right ? -1 : left > right ? 1 : 0).map(([key, value]) => `${key}=${value.toLowerCase()}`);
   return [product.kind.toLowerCase(), normalizeMeasure(product.measure), ...pairs].join("|");
 }
@@ -1643,7 +1647,8 @@ var init_classification = __esm({
       { id: "identificacion", label: "Identificaci\xF3n", system: false, options: ["N\xB0 1", "N\xB0 3", "N\xB0 6", "Punto Azul", "Punto Rojo", "Punto Negro", "N\xB0 3 Punto Azul"] },
       { id: "corte-esquina", label: "Corte esquina", system: false, options: ["Con corte", "Sin corte", "Con corte en maquina"] },
       { id: "terminacion", label: "Terminaci\xF3n", system: false, options: ["Cepillado", "Rebaje en todas las tablas del piso", "R\xFAstico"] },
-      { id: TREATMENT_LEVEL, label: "Tratamiento", system: true, options: ["Sin HT", "Con HT"] },
+      // Solo informativo: qué maneja habitualmente el cliente. No forma parte del nombre ni de la identidad del producto.
+      { id: TREATMENT_LEVEL, label: "Tratamiento habitual", system: true, options: ["Sin HT", "Con HT"] },
       { id: LOGO_LEVEL, label: "Logo propio", system: false, options: ["A", "Crufi", "MSJ"] }
     ];
     requiresHeatTreatment = (value) => Boolean(value?.trim().startsWith("Con HT"));
@@ -1658,9 +1663,7 @@ function productLabel(product, operationalName) {
   if (!operationalName?.trim() && hasClassification(product)) return canonicalProductName(product.stockName?.trim() || buildProductName(product));
   const name = operationalName?.trim();
   if (name) return canonicalProductName(name);
-  const base = product.stockName?.trim() || [product.kind, product.measure ?? "Sin medida"].join(" / ");
-  const treatment = productHeatTreatmentLabel(base) ? "" : treatmentOf(product);
-  return canonicalProductName([base, treatment].filter(Boolean).join(" / "));
+  return canonicalProductName(product.stockName?.trim() || [product.kind, product.measure ?? "Sin medida"].join(" / "));
 }
 var allowedAssetTypes, maximumAssetBytes;
 var init_master_data = __esm({
@@ -1723,7 +1726,6 @@ function scopeStockInventory(rows, orders2) {
   });
 }
 function orderStockReservations(orders2, products2) {
-  const productMap = new Map(products2.map((product) => [product.id, product]));
   const reserved = /* @__PURE__ */ new Map();
   for (const order of orders2.filter((item) => getOrderOperationalStatus(item) !== "cancelled")) for (const line of order.lines) {
     if (!line.productId) continue;
@@ -1734,10 +1736,9 @@ function orderStockReservations(orders2, products2) {
     const delivered = shipmentLines.reduce((sum, { item }) => sum + item.deliveredQuantity, 0);
     const shipped = shipmentLines.reduce((sum, { item, dispatched }) => sum + (dispatched ? item.loadedQuantity ?? item.plannedQuantity : item.deliveredQuantity), 0);
     const openQuantity = Math.max(line.quantity - delivered, 0);
-    const requiresTreatment = productMap.get(line.productId)?.requiresTreatment === true;
-    const readyForOrder = requiresTreatment ? treated : producedForOrder + stockReady;
-    const ready = Math.min(openQuantity, Math.max(readyForOrder - shipped, line.readyReservedQuantity ?? 0, 0));
-    const pending = Math.min(Math.max(openQuantity - ready, 0), requiresTreatment ? Math.max(producedForOrder + stockReady - treated, 0) : 0);
+    const withHT = line.requiresTreatment === true;
+    const ready = withHT ? Math.min(openQuantity, Math.max(treated - shipped, line.readyReservedQuantity ?? 0, 0)) : 0;
+    const pending = withHT ? Math.min(Math.max(openQuantity - ready, 0), Math.max(producedForOrder + stockReady - treated, 0)) : Math.min(openQuantity, Math.max(producedForOrder + stockReady - shipped, line.readyReservedQuantity ?? 0, 0));
     if (pending === 0 && ready === 0) continue;
     const current = reserved.get(line.productId) ?? { pending: 0, ready: 0, orders: [] };
     current.pending += pending;
@@ -1832,7 +1833,7 @@ function mapOrder(row) {
     dryingStartDate: row.drying_start_date ?? void 0,
     dryingEndDate: row.drying_end_date ?? void 0,
     dryingNote: row.drying_note ?? void 0,
-    lines: [...row.order_lines ?? []].sort((a, b) => a.position - b.position).map((line) => ({ id: line.id, product: canonicalProductName(line.product), productId: line.product_id ?? void 0, clientProductId: line.client_product_id ?? void 0, quantity: line.requested_quantity ?? line.quantity, preparation: line.preparation ?? void 0, requiresTreatment: requiresTreatmentFromLabel(line.product), stockReadyQuantity: line.stock_ready_quantity || void 0, stockPendingQuantity: line.stock_pending_quantity || void 0 }))
+    lines: [...row.order_lines ?? []].sort((a, b) => a.position - b.position).map((line) => ({ id: line.id, product: canonicalProductName(line.product), productId: line.product_id ?? void 0, clientProductId: line.client_product_id ?? void 0, quantity: line.requested_quantity ?? line.quantity, preparation: line.preparation ?? void 0, requiresTreatment: line.requires_treatment ?? null, stockReadyQuantity: line.stock_ready_quantity || void 0, stockPendingQuantity: line.stock_pending_quantity || void 0 }))
   };
 }
 async function attachDatabaseOperations(orders2) {
@@ -2280,7 +2281,8 @@ async function getClientProductOptions(clientId, activeOnly = true) {
     label: productLabel(item.product, item.operationalName),
     code: item.product.code ?? item.code,
     clientAddress: detail.client.address,
-    treatmentRequired: item.product.requiresTreatment
+    treatmentRequired: item.product.requiresTreatment,
+    habitualTreatment: item.product.attributes?.tratamiento?.trim() || void 0
   }));
 }
 async function createClientProduct(clientId, input) {
@@ -2640,15 +2642,17 @@ async function deleteOrder(id) {
 }
 async function splitStockForLines(lines) {
   if (!lines.some((line) => line.fromStock > 0)) return lines.map(() => ({ ready: 0, pending: 0 }));
-  const [summary, products2] = await Promise.all([getStockSummary(), getProducts()]);
+  const summary = await getStockSummary();
   const readyLeft = new Map(summary.map((row) => [row.product.id, Math.max(row.available, 0)]));
   const pendingLeft = new Map(summary.map((row) => [row.product.id, Math.max(row.pending - Math.max(row.reserved - Math.max(row.ready - row.available, 0), 0), 0)]));
   return lines.map((line) => {
     if (!line.fromStock || !line.productId) return { ready: 0, pending: 0 };
-    const treated = products2.find((product) => product.id === line.productId)?.requiresTreatment === true;
+    if (line.requiresTreatment !== true) {
+      pendingLeft.set(line.productId, (pendingLeft.get(line.productId) ?? 0) - line.fromStock);
+      return { ready: 0, pending: line.fromStock };
+    }
     const ready = Math.min(line.fromStock, readyLeft.get(line.productId) ?? 0);
     readyLeft.set(line.productId, (readyLeft.get(line.productId) ?? 0) - ready);
-    if (!treated) return { ready: line.fromStock, pending: 0 };
     const pending = line.fromStock - ready;
     pendingLeft.set(line.productId, (pendingLeft.get(line.productId) ?? 0) - pending);
     return { ready, pending };
@@ -2683,26 +2687,21 @@ async function createOrder(input) {
         order2 = await getDatabaseOrder(id2) ?? order2;
       }
     }
-    if (input.lines.some((line) => (line.fromStock ?? 0) > 0)) {
-      const created = order2;
-      const split2 = await splitStockForLines(input.lines.map((line, index) => ({ productId: created.lines[index]?.productId, quantity: line.quantity, fromStock: line.fromStock ?? 0 })));
-      for (const [index, line] of created.lines.entries()) {
-        if (!split2[index] || split2[index].ready + split2[index].pending === 0) continue;
-        await supabaseServerRequest(`/rest/v1/order_lines?id=eq.${encodeURIComponent(line.id)}`, {
-          method: "PATCH",
-          body: JSON.stringify({ stock_ready_quantity: split2[index].ready, stock_pending_quantity: split2[index].pending })
-        });
-      }
-      if (allFromStock) await supabaseServerRequest(`/rest/v1/orders?id=eq.${encodeURIComponent(id2)}`, { method: "PATCH", body: JSON.stringify({ production_defined: true }) });
-      order2 = await getDatabaseOrder(id2) ?? order2;
+    const created = order2;
+    const split2 = await splitStockForLines(input.lines.map((line, index) => ({ productId: created.lines[index]?.productId, quantity: line.quantity, fromStock: line.fromStock ?? 0, requiresTreatment: line.requiresTreatment })));
+    for (const [index, line] of created.lines.entries()) {
+      const changes = { requires_treatment: typeof input.lines[index]?.requiresTreatment === "boolean" ? input.lines[index].requiresTreatment : null };
+      if (split2[index] && split2[index].ready + split2[index].pending > 0) Object.assign(changes, { stock_ready_quantity: split2[index].ready, stock_pending_quantity: split2[index].pending });
+      await supabaseServerRequest(`/rest/v1/order_lines?id=eq.${encodeURIComponent(line.id)}`, { method: "PATCH", body: JSON.stringify(changes) });
     }
-    return order2;
+    if (allFromStock && input.lines.some((line) => (line.fromStock ?? 0) > 0)) await supabaseServerRequest(`/rest/v1/orders?id=eq.${encodeURIComponent(id2)}`, { method: "PATCH", body: JSON.stringify({ production_defined: true }) });
+    return await getDatabaseOrder(id2) ?? order2;
   }
   const selected = input.lines.map((line) => ({ line, relation: memoryClientProducts.find((item) => String(item.id) === String(line.clientProductId)) }));
   const client = memoryClients.find((item) => item.id === selected[0]?.relation?.clientId);
   if (!client || !client.active || selected.some(({ relation }) => !relation || relation.clientId !== client.id || !relation.active || !clientProductReady(relation))) throw new Error("Los productos deben estar activos y pertenecer al mismo cliente.");
   const requested = input.lines.reduce((sum, line) => sum + line.quantity, 0);
-  const resolvedLines = selected.map(({ line, relation }, index) => ({ id: "", product: productLabel(relation.product, relation.operationalName), productId: relation.productId, clientProductId: relation.id, quantity: line.quantity, requiresTreatment: relation.product.requiresTreatment, index }));
+  const resolvedLines = selected.map(({ line, relation }, index) => ({ id: "", product: productLabel(relation.product, relation.operationalName), productId: relation.productId, clientProductId: relation.id, quantity: line.quantity, requiresTreatment: typeof line.requiresTreatment === "boolean" ? line.requiresTreatment : null, index }));
   const resolvedProduct = resolvedLines.map((line) => line.product).join(" \xB7 ");
   const id = `pedido-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
   const order = {
@@ -2738,7 +2737,7 @@ async function createOrder(input) {
     lines: resolvedLines.map((line) => ({ ...line, id: `${id}-${line.index + 1}`, productionAllocations: [] })),
     source: "Alta desde dashboard"
   };
-  const split = await splitStockForLines(resolvedLines.map((line, index) => ({ productId: line.productId, quantity: line.quantity, fromStock: input.lines[index].fromStock ?? 0 })));
+  const split = await splitStockForLines(resolvedLines.map((line, index) => ({ productId: line.productId, quantity: line.quantity, fromStock: input.lines[index].fromStock ?? 0, requiresTreatment: line.requiresTreatment })));
   order.lines.forEach((line, index) => {
     if (split[index].ready) line.stockReadyQuantity = split[index].ready;
     if (split[index].pending) line.stockPendingQuantity = split[index].pending;
@@ -2853,6 +2852,22 @@ function refreshMemoryOrder(order) {
     order.dateLabel = formatPlannedDate(next.plannedDate);
   }
 }
+async function setOrderLineTreatment(orderLineId, requiresTreatment) {
+  if (!useMemoryStore) {
+    const current = (await getOrders()).find((item) => item.lines.some((line2) => line2.id === orderLineId));
+    if (!current) return null;
+    await supabaseServerRequest(`/rest/v1/order_lines?id=eq.${encodeURIComponent(orderLineId)}`, { method: "PATCH", body: JSON.stringify({ requires_treatment: requiresTreatment }) });
+    return await getDatabaseOrder(current.id) ?? null;
+  }
+  const order = memoryOrders.find((item) => item.lines.some((line2) => line2.id === orderLineId));
+  const line = order?.lines.find((item) => item.id === orderLineId);
+  if (!order || !line) return null;
+  const from = heatText(line.requiresTreatment);
+  line.requiresTreatment = requiresTreatment;
+  const to = heatText(requiresTreatment);
+  if (from !== to) memoryHistory.set(order.id, [{ id: `ht-${crypto.randomUUID()}`, changedAt: new Intl.DateTimeFormat("es-UY", { dateStyle: "short", timeStyle: "short" }).format(/* @__PURE__ */ new Date()), kind: "cambio", note: `${line.product}: lleva HT`, changes: [{ field: "Lleva HT", from, to }] }, ...memoryHistory.get(order.id) ?? []]);
+  return order;
+}
 async function replaceProductionAllocations(orderLineId, allocations) {
   if (!useMemoryStore) {
     const currentOrder = (await getOrders()).find((item) => item.lines.some((line2) => line2.id === orderLineId));
@@ -2936,6 +2951,13 @@ async function updatePlannedShipment(shipmentId, input) {
   refreshMemoryOrder(order);
   return shipment;
 }
+function memoryLineStockState(line) {
+  return line.requiresTreatment === true ? "ready" : "pending_treatment";
+}
+function memoryPendingReservable(productId, wanted, stock) {
+  const reserved = memoryStockReservations.filter((item) => item.productId === productId && item.status === "active" && item.stockState === "pending_treatment").reduce((sum, item) => sum + item.quantity, 0);
+  return Math.min(Math.max((stock?.pending ?? 0) - reserved, 0), wanted);
+}
 async function transitionShipment(shipmentId, input) {
   if (!useMemoryStore) {
     await supabaseServerRequest("/rest/v1/rpc/transition_shipment_v3", { method: "POST", body: JSON.stringify({ p_shipment_id: Number(shipmentId), p_next_status: input.nextStatus, p_remittance: input.remittance?.trim() || null, p_shared_remittance_reason: input.sharedRemittanceReason?.trim() || null, p_delivered_lines: input.deliveredLines ?? [], p_loaded_lines: input.loadedLines ?? null, p_responsible: input.responsible?.trim() || "Operaci\xF3n" }) });
@@ -2955,13 +2977,14 @@ async function transitionShipment(shipmentId, input) {
       const stock = (await getStockSummary()).find((item) => item.product.id === orderLine.productId);
       const ownClaim = orderStockReservations([order], memoryProducts).get(orderLine.productId)?.ready ?? 0;
       const ownReserved = order.lines.filter((item) => item.productId === orderLine.productId).reduce((sum, item) => sum + (item.readyReservedQuantity ?? 0), 0);
-      const activeReserved = memoryStockReservations.filter((item) => item.productId === orderLine.productId && item.status === "active").reduce((sum, item) => sum + item.quantity, 0);
-      const quantity = Math.min(
+      const activeReserved = memoryStockReservations.filter((item) => item.productId === orderLine.productId && item.status === "active" && (item.stockState ?? "ready") === "ready").reduce((sum, item) => sum + item.quantity, 0);
+      const lineState = memoryLineStockState(orderLine);
+      const quantity = lineState === "pending_treatment" ? memoryPendingReservable(orderLine.productId, shipmentLine.plannedQuantity, stock) : Math.min(
         Math.max((stock?.available ?? 0) + ownClaim - ownReserved, 0),
         Math.max((stock?.ready ?? 0) - activeReserved, 0),
         shipmentLine.plannedQuantity
       );
-      if (quantity > 0) memoryStockReservations.push({ id: `reservation-${crypto.randomUUID()}`, shipmentLineId: shipmentLine.id, productId: orderLine.productId, quantity, status: "active" });
+      if (quantity > 0) memoryStockReservations.push({ id: `reservation-${crypto.randomUUID()}`, shipmentLineId: shipmentLine.id, productId: orderLine.productId, quantity, status: "active", stockState: lineState });
       orderLine.readyReservedQuantity = (orderLine.readyReservedQuantity ?? 0) + quantity;
     }
   }
@@ -2984,8 +3007,9 @@ async function transitionShipment(shipmentId, input) {
       const stock = (await getStockSummary()).find((item) => item.product.id === orderLine.productId);
       const ownClaim = orderStockReservations([order], memoryProducts).get(orderLine.productId)?.ready ?? 0;
       const ownReserved = order.lines.filter((item) => item.productId === orderLine.productId).reduce((sum, item) => sum + (item.readyReservedQuantity ?? 0), 0);
-      const activeReserved = memoryStockReservations.filter((item) => item.productId === orderLine.productId && item.status === "active").reduce((sum, item) => sum + item.quantity, 0);
-      const reserved = Math.min(
+      const activeReserved = memoryStockReservations.filter((item) => item.productId === orderLine.productId && item.status === "active" && (item.stockState ?? "ready") === "ready").reduce((sum, item) => sum + item.quantity, 0);
+      const lineState = memoryLineStockState(orderLine);
+      const reserved = lineState === "pending_treatment" ? memoryPendingReservable(orderLine.productId, loaded, stock) : Math.min(
         Math.max((stock?.available ?? 0) + ownClaim - ownReserved, 0),
         Math.max((stock?.ready ?? 0) - activeReserved, 0),
         loaded
@@ -2995,7 +3019,8 @@ async function transitionShipment(shipmentId, input) {
         shipmentLineId: shipmentLine.id,
         productId: orderLine.productId,
         quantity: reserved,
-        status: "active"
+        status: "active",
+        stockState: lineState
       });
       orderLine.readyReservedQuantity = (orderLine.readyReservedQuantity ?? 0) + reserved;
     }
@@ -3014,7 +3039,7 @@ async function transitionShipment(shipmentId, input) {
     const actual = shipmentLine.loadedQuantity ?? shipmentLine.plannedQuantity;
     if (actual === 0) continue;
     const now3 = (/* @__PURE__ */ new Date()).toISOString();
-    memoryStockMovements.push({ id: `movement-${memoryTreatmentId++}`, productId: orderLine.productId, stockState: "ready", quantity: -actual, movementType: "dispatch", orderLineId: orderLine.id, shipmentLineId: shipmentLine.id, remittance, transformationId: crypto.randomUUID(), performedAt: now3, responsible: input.responsible?.trim() || "Operaci\xF3n", note: `Despacho de viaje ${shipment.id}`, createdAt: now3 });
+    memoryStockMovements.push({ id: `movement-${memoryTreatmentId++}`, productId: orderLine.productId, stockState: memoryLineStockState(orderLine), quantity: -actual, movementType: "dispatch", orderLineId: orderLine.id, shipmentLineId: shipmentLine.id, remittance, transformationId: crypto.randomUUID(), performedAt: now3, responsible: input.responsible?.trim() || "Operaci\xF3n", note: `Despacho de viaje ${shipment.id}`, createdAt: now3 });
     if (reservation) {
       reservation.status = "consumed";
       orderLine.readyReservedQuantity = Math.max((orderLine.readyReservedQuantity ?? 0) - reservation.quantity, 0);
@@ -3699,7 +3724,7 @@ async function completeProductionAllocation(id, actualQuantity, completionNote) 
     memoryStockMovements.push({
       id: `movement-${memoryTreatmentId++}`,
       productId: product.id,
-      stockState: product.requiresTreatment ? "pending_treatment" : "ready",
+      stockState: "pending_treatment",
       quantity: actualQuantity,
       movementType: "production_receipt",
       productionAllocationId: id,
@@ -3737,7 +3762,7 @@ async function recordProductionResult(id, actualQuantity, actualDate, destinatio
     if (actualQuantity > 0) memoryStockMovements.push({
       id: `movement-${memoryTreatmentId++}`,
       productId: product2.id,
-      stockState: product2.requiresTreatment ? "pending_treatment" : "ready",
+      stockState: "pending_treatment",
       quantity: actualQuantity,
       movementType: "production_receipt",
       productionAllocationId: id,
@@ -3759,7 +3784,7 @@ async function recordProductionResult(id, actualQuantity, actualDate, destinatio
   if (actualQuantity > 0) memoryStockMovements.push({
     id: `movement-${memoryTreatmentId++}`,
     productId: product.id,
-    stockState: product.requiresTreatment ? "pending_treatment" : "ready",
+    stockState: "pending_treatment",
     quantity: actualQuantity,
     movementType: "production_receipt",
     productionAllocationId: id,
@@ -3906,7 +3931,6 @@ async function recordTreatmentNotPerformed(input) {
   if (!order?.dryingStartDate || !line || isOrderClosed(order) || input.date < order.dryingStartDate || input.date > (order.dryingEndDate ?? order.dryingStartDate)) {
     throw new Error("El lote ya no est\xE1 programado para esa fecha.");
   }
-  if (!line.requiresTreatment && !(await getProducts()).some((product) => product.id === line.productId && product.requiresTreatment)) throw new Error("El producto no requiere HT.");
   const existing = await getTreatmentNotPerformed(input.date, addDays(input.date, 1));
   if (existing.some((result) => result.orderLineId === input.orderLineId)) return;
   const note = [`${treatmentNotPerformedPrefix}${input.date} \xB7 ${input.orderLineId}`, `Responsable: ${input.responsible}`, input.note].filter(Boolean).join("\n");
@@ -3931,7 +3955,7 @@ async function getTreatmentOptions() {
     }
     return { productId: relation.productId, destinations };
   }));
-  return products2.filter((product) => product.requiresTreatment).map((product) => {
+  return products2.filter((product) => product.stockActive !== false).map((product) => {
     const balance = balances.get(product.id) ?? { pending: 0, ready: 0 };
     return {
       product,
@@ -3964,7 +3988,7 @@ async function recordTreatmentBatch(input) {
     }) });
   }
   const product = memoryProducts.find((item) => item.id === input.productId);
-  if (!product || !product.requiresTreatment) throw new Error("El producto no requiere HT.");
+  if (!product) throw new Error("Producto no encontrado.");
   if (!Number.isInteger(input.quantity) || input.quantity <= 0) throw new Error("La cantidad debe ser mayor a cero.");
   if (!input.responsible.trim()) throw new Error("Indique qui\xE9n realiz\xF3 el HT.");
   let relation = input.clientProductId === void 0 ? void 0 : memoryClientProducts.find((item) => String(item.id) === String(input.clientProductId));
@@ -4049,10 +4073,10 @@ async function getStockSummary(includeOrderCommitments = false) {
     const orderReservations2 = orderStockReservations(memoryOrders, products2);
     const rows2 = products2.map((product) => {
       const balance = balances2.get(product.id) ?? { pending: 0, ready: 0 };
-      const shipmentReserved = memoryStockReservations.filter((item) => item.productId === product.id && item.status === "active").reduce((sum, item) => sum + item.quantity, 0);
+      const shipmentReserved = memoryStockReservations.filter((item) => item.productId === product.id && item.status === "active" && (item.stockState ?? "ready") === "ready").reduce((sum, item) => sum + item.quantity, 0);
       const assigned = orderReservations2.get(product.id) ?? { pending: 0, ready: 0, orders: [] };
       const readyReserved = Math.min(Math.max(balance.ready, 0), Math.max(shipmentReserved, assigned.ready));
-      const pendingReserved = Math.min(balance.pending, assigned.pending);
+      const pendingReserved = Math.min(Math.max(balance.pending, 0), assigned.pending);
       const reserved = readyReserved + pendingReserved;
       const available = Math.max(balance.ready - readyReserved, 0);
       return { product, pending: balance.pending, ready: balance.ready, reserved, available, physical: balance.pending + balance.ready, ...includeOrderCommitments ? { orderCommitments: assigned.orders } : {} };
@@ -4076,7 +4100,7 @@ async function getStockSummary(includeOrderCommitments = false) {
     }))).sort((a, b) => a.date.localeCompare(b.date));
     const assigned = orderReservations.get(row.product_id) ?? { pending: 0, ready: 0, orders: [] };
     const readyReserved = Math.min(Math.max(row.ready_quantity, 0), Math.max(row.reserved_quantity, assigned.ready));
-    const pendingReserved = Math.min(row.pending_quantity, assigned.pending);
+    const pendingReserved = Math.min(Math.max(row.pending_quantity, 0), assigned.pending);
     const available = Math.max(row.ready_quantity - readyReserved, 0);
     return {
       product: productMap.get(row.product_id) ?? { id: row.product_id, kind: "Pallet", requiresTreatment: false, stockName: row.product_id },
@@ -4141,7 +4165,7 @@ async function reverseStockMovement(id, input) {
     return newId;
   });
 }
-var useMemoryStore, memoryOrders, memoryHistory, memoryProducts, memoryProductLevels, memoryProviders, memoryClients, memoryClientProducts, memoryAssetFiles, memoryMasterId, memoryCapacityRules, memoryInternalDefaults, memoryAvailablePeople, memoryExternalDefaults, memoryTransportDefaults, memoryCapacityAdjustments, memoryProductionResources, memoryProductionRules, memoryStockAllocations, memoryProductionId, memoryStockMovements, memoryStockReservations, memoryTreatmentBatches, memoryTreatmentId, masterSelect, memoryClientSites, mapClientSite, shipmentHistoryStatus, shipmentHistoryReasons, mapProductionResource, treatmentNotPerformedPrefix;
+var useMemoryStore, memoryOrders, memoryHistory, memoryProducts, memoryProductLevels, memoryProviders, memoryClients, memoryClientProducts, memoryAssetFiles, memoryMasterId, memoryCapacityRules, memoryInternalDefaults, memoryAvailablePeople, memoryExternalDefaults, memoryTransportDefaults, memoryCapacityAdjustments, memoryProductionResources, memoryProductionRules, memoryStockAllocations, memoryProductionId, memoryStockMovements, memoryStockReservations, memoryTreatmentBatches, memoryTreatmentId, masterSelect, memoryClientSites, mapClientSite, heatText, shipmentHistoryStatus, shipmentHistoryReasons, mapProductionResource, treatmentNotPerformedPrefix;
 var init_store = __esm({
   "app/api/store.ts"() {
     "use strict";
@@ -4223,6 +4247,7 @@ var init_store = __esm({
     masterSelect = "id,client_id,product_id,operational_name,active,display_order,created_at,updated_at,products(*),client_product_assets(id,client_product_id,storage_path,file_name,asset_type,mime_type,size_bytes,alt_text,is_primary,active,created_at)";
     memoryClientSites = [];
     mapClientSite = (row) => ({ id: row.id, clientId: row.client_id, name: row.name, address: row.address, department: row.department ?? void 0, active: row.active });
+    heatText = (value) => value === true ? "S\xED" : value === false ? "No" : "A definir";
     shipmentHistoryStatus = { planned: "Planificado", ready: "Pronto", loaded: "Cargado", dispatched: "En viaje", delivered: "Entregado", cancelled: "Cancelado" };
     shipmentHistoryReasons = { production: "Producci\xF3n", logistics: "Log\xEDstica", client: "Cliente", weather: "Clima / lluvia", other: "Otro" };
     mapProductionResource = (row) => ({ id: row.id, name: row.name, resourceType: row.resource_type, providerId: row.provider_id ?? void 0, active: row.active, displayOrder: row.display_order, productKinds: row.product_kinds?.length ? row.product_kinds : void 0 });
@@ -5013,9 +5038,12 @@ function iso(date) {
 function productLabel2(value) {
   return canonicalProductName(value).trim();
 }
-function treatmentSummary(lines) {
-  const labels2 = new Set(lines.map((line) => productHeatTreatmentLabel(line.product)).filter(Boolean));
-  return ["Con HT", "Sin HT"].filter((label) => labels2.has(label)).join(" y ");
+function treatmentSummary(lines, orderLines) {
+  const labels2 = new Set(lines.map((line) => {
+    const value = orderLines.find((item) => item.id === line.orderLineId)?.requiresTreatment;
+    return value === true ? "Con HT" : value === false ? "Sin HT" : "HT a definir";
+  }));
+  return ["Con HT", "Sin HT", "HT a definir"].filter((label) => labels2.has(label)).join(" y ");
 }
 async function GET(request) {
   const url = new URL(request.url);
@@ -5038,7 +5066,7 @@ async function GET(request) {
     totalQuantity: shipment.lines.reduce((sum, line) => sum + line.plannedQuantity, 0),
     productLines: shipment.lines.map((line) => `${productLabel2(line.product)} (${line.plannedQuantity})`),
     productSummary: shipment.lines.map((line) => `${productLabel2(line.product)} (${line.plannedQuantity})`).join(" \xB7 "),
-    treatmentSummary: treatmentSummary(shipment.lines)
+    treatmentSummary: treatmentSummary(shipment.lines, order.lines)
   })));
   const inRange = (date) => Boolean(date && date >= from && date <= to);
   const production = orders2.filter((order) => getOrderOperationalStatus(order) !== "cancelled").flatMap((order) => {
@@ -5570,7 +5598,15 @@ async function GET11() {
 async function POST5(request) {
   const payload = await request.json();
   const rawLines = Array.isArray(payload.lines) ? payload.lines : payload.clientProductId !== void 0 ? [{ clientProductId: payload.clientProductId, quantity: payload.requested }] : [];
-  const lines = rawLines.map((line) => ({ clientProductId: line.clientProductId, quantity: Number(line.quantity), fromStock: line.fromStock === void 0 ? void 0 : Number(line.fromStock) })).filter((line) => (typeof line.clientProductId === "number" || typeof line.clientProductId === "string") && Number.isInteger(line.quantity) && line.quantity > 0);
+  const lines = rawLines.map((line) => {
+    const extra = line;
+    return {
+      clientProductId: line.clientProductId,
+      quantity: Number(line.quantity),
+      fromStock: extra.fromStock === void 0 ? void 0 : Number(extra.fromStock),
+      requiresTreatment: typeof extra.requiresTreatment === "boolean" ? extra.requiresTreatment : null
+    };
+  }).filter((line) => (typeof line.clientProductId === "number" || typeof line.clientProductId === "string") && Number.isInteger(line.quantity) && line.quantity > 0);
   const orderDate = typeof payload.orderDate === "string" && isoDate6.test(payload.orderDate) ? payload.orderDate : "";
   const plannedDate = typeof payload.plannedDate === "string" && isoDate6.test(payload.plannedDate) ? payload.plannedDate : "";
   const requiredOperations = Array.isArray(payload.requiredOperations) ? payload.requiredOperations.filter((item) => operations3.includes(item)) : [];
@@ -5872,9 +5908,9 @@ async function POST11(request) {
     const quantity = Number(body.quantity);
     const productId = typeof body.productId === "string" ? body.productId : "";
     const stockState = body.stockState === "ready" ? "ready" : body.stockState === "pending_treatment" ? "pending_treatment" : null;
-    const movementType = ["internal_production", "supplier_receipt", "return"].includes(String(body.movementType)) ? body.movementType : null;
+    const movementType = ["initial_stock", "internal_production", "supplier_receipt", "return"].includes(String(body.movementType)) ? body.movementType : null;
     const occurredAt = typeof body.occurredAt === "string" ? body.occurredAt : "";
-    const responsible = typeof body.responsible === "string" ? body.responsible.trim() : "";
+    const responsible = currentActor()?.name.trim() || (typeof body.responsible === "string" ? body.responsible.trim() : "");
     if (!productId || !stockState || !movementType || !Number.isInteger(quantity) || quantity <= 0 || Number.isNaN(Date.parse(occurredAt)) || !responsible) return Response.json({ error: "Complete producto, estado, cantidad, momento y responsable." }, { status: 400 });
     const movementId = await recordStockReceipt({ productId, stockState, quantity, movementType, providerId: typeof body.providerId === "string" ? body.providerId : void 0, sourceReference: typeof body.sourceReference === "string" ? body.sourceReference : void 0, occurredAt, responsible, note: typeof body.note === "string" ? body.note : void 0 });
     return Response.json({ movementId }, { status: 201 });
@@ -5885,6 +5921,7 @@ async function POST11(request) {
 var init_route23 = __esm({
   "app/api/stock/movements/receipts/route.ts"() {
     "use strict";
+    init_access();
     init_store();
   }
 });
@@ -6419,9 +6456,33 @@ var init_route41 = __esm({
   }
 });
 
-// app/api/orders/[id]/drying/route.ts
+// app/api/order-lines/[id]/route.ts
 var route_exports42 = {};
 __export(route_exports42, {
+  PATCH: () => PATCH7
+});
+async function PATCH7(request, context) {
+  const payload = await request.json().catch(() => ({}));
+  if (!("requiresTreatment" in payload) || payload.requiresTreatment !== null && typeof payload.requiresTreatment !== "boolean") {
+    return Response.json({ error: "Indique si la l\xEDnea lleva HT (s\xED, no o a definir)." }, { status: 400 });
+  }
+  try {
+    const order = await setOrderLineTreatment((await context.params).id, payload.requiresTreatment);
+    return order ? Response.json({ order }) : Response.json({ error: "L\xEDnea no encontrada." }, { status: 404 });
+  } catch (error) {
+    return Response.json({ error: error instanceof Error ? error.message : "No se pudo guardar." }, { status: 400 });
+  }
+}
+var init_route42 = __esm({
+  "app/api/order-lines/[id]/route.ts"() {
+    "use strict";
+    init_store();
+  }
+});
+
+// app/api/orders/[id]/drying/route.ts
+var route_exports43 = {};
+__export(route_exports43, {
   POST: () => POST20
 });
 async function POST20(request, { params }) {
@@ -6441,7 +6502,7 @@ async function POST20(request, { params }) {
   }
 }
 var isoDate9;
-var init_route42 = __esm({
+var init_route43 = __esm({
   "app/api/orders/[id]/drying/route.ts"() {
     "use strict";
     init_store();
@@ -6450,15 +6511,15 @@ var init_route42 = __esm({
 });
 
 // app/api/orders/[id]/history/route.ts
-var route_exports43 = {};
-__export(route_exports43, {
+var route_exports44 = {};
+__export(route_exports44, {
   GET: () => GET27
 });
 async function GET27(_request, context) {
   const { id } = await context.params;
   return Response.json({ history: await getOrderHistory(id) });
 }
-var init_route43 = __esm({
+var init_route44 = __esm({
   "app/api/orders/[id]/history/route.ts"() {
     "use strict";
     init_store();
@@ -6466,8 +6527,8 @@ var init_route43 = __esm({
 });
 
 // app/api/orders/[id]/production-plan/route.ts
-var route_exports44 = {};
-__export(route_exports44, {
+var route_exports45 = {};
+__export(route_exports45, {
   POST: () => POST21
 });
 async function POST21(request, { params }) {
@@ -6480,7 +6541,7 @@ async function POST21(request, { params }) {
     return Response.json({ error: error instanceof Error ? error.message : "No se pudo guardar la planificaci\xF3n." }, { status: 400 });
   }
 }
-var init_route44 = __esm({
+var init_route45 = __esm({
   "app/api/orders/[id]/production-plan/route.ts"() {
     "use strict";
     init_store();
@@ -6488,17 +6549,17 @@ var init_route44 = __esm({
 });
 
 // app/api/orders/[id]/route.ts
-var route_exports45 = {};
-__export(route_exports45, {
+var route_exports46 = {};
+__export(route_exports46, {
   DELETE: () => DELETE6,
   GET: () => GET28,
-  PATCH: () => PATCH7
+  PATCH: () => PATCH8
 });
 async function GET28(_request, context) {
   const order = await getOrderDetail((await context.params).id);
   return order ? Response.json({ order }) : Response.json({ error: "Pedido no encontrado." }, { status: 404 });
 }
-async function PATCH7(request, context) {
+async function PATCH8(request, context) {
   const { id } = await context.params;
   const payload = await request.json();
   const transportCandidate = typeof payload.transport === "string" ? payload.transport.trim() : void 0;
@@ -6540,7 +6601,7 @@ async function DELETE6(_request, context) {
     return Response.json({ error: message }, { status: message === "Pedido no encontrado." ? 404 : 409 });
   }
 }
-var init_route45 = __esm({
+var init_route46 = __esm({
   "app/api/orders/[id]/route.ts"() {
     "use strict";
     init_store();
@@ -6548,8 +6609,8 @@ var init_route45 = __esm({
 });
 
 // app/api/orders/[id]/shipments/route.ts
-var route_exports46 = {};
-__export(route_exports46, {
+var route_exports47 = {};
+__export(route_exports47, {
   POST: () => POST22
 });
 async function POST22(request, context) {
@@ -6564,7 +6625,7 @@ async function POST22(request, context) {
     return Response.json({ error: error instanceof Error ? error.message : "No se pudo crear el viaje." }, { status: 400 });
   }
 }
-var init_route46 = __esm({
+var init_route47 = __esm({
   "app/api/orders/[id]/shipments/route.ts"() {
     "use strict";
     init_store();
@@ -6572,8 +6633,8 @@ var init_route46 = __esm({
 });
 
 // app/api/orders/[id]/transport/route.ts
-var route_exports47 = {};
-__export(route_exports47, {
+var route_exports48 = {};
+__export(route_exports48, {
   POST: () => POST23
 });
 async function POST23(request, { params }) {
@@ -6589,7 +6650,7 @@ async function POST23(request, { params }) {
     return Response.json({ error: error instanceof Error ? error.message : "No se pudo asignar el transporte." }, { status: 400 });
   }
 }
-var init_route47 = __esm({
+var init_route48 = __esm({
   "app/api/orders/[id]/transport/route.ts"() {
     "use strict";
     init_store();
@@ -6597,8 +6658,8 @@ var init_route47 = __esm({
 });
 
 // app/api/orders/[id]/updates/route.ts
-var route_exports48 = {};
-__export(route_exports48, {
+var route_exports49 = {};
+__export(route_exports49, {
   POST: () => POST24
 });
 async function POST24(request, { params }) {
@@ -6636,7 +6697,7 @@ async function POST24(request, { params }) {
   }
 }
 var updateKinds;
-var init_route48 = __esm({
+var init_route49 = __esm({
   "app/api/orders/[id]/updates/route.ts"() {
     "use strict";
     init_store();
@@ -6645,8 +6706,8 @@ var init_route48 = __esm({
 });
 
 // app/api/production-allocations/[id]/complete/route.ts
-var route_exports49 = {};
-__export(route_exports49, {
+var route_exports50 = {};
+__export(route_exports50, {
   POST: () => POST25
 });
 async function POST25(request, context) {
@@ -6662,7 +6723,7 @@ async function POST25(request, context) {
     return Response.json({ error: error instanceof Error ? error.message : "No se pudo completar la asignaci\xF3n." }, { status: 400 });
   }
 }
-var init_route49 = __esm({
+var init_route50 = __esm({
   "app/api/production-allocations/[id]/complete/route.ts"() {
     "use strict";
     init_store();
@@ -6670,8 +6731,8 @@ var init_route49 = __esm({
 });
 
 // app/api/production-allocations/[id]/confirm/route.ts
-var route_exports50 = {};
-__export(route_exports50, {
+var route_exports51 = {};
+__export(route_exports51, {
   POST: () => POST26
 });
 async function POST26(request, context) {
@@ -6688,7 +6749,7 @@ async function POST26(request, context) {
     return Response.json({ error: error instanceof Error ? error.message : "No se pudo confirmar la asignaci\xF3n." }, { status: 400 });
   }
 }
-var init_route50 = __esm({
+var init_route51 = __esm({
   "app/api/production-allocations/[id]/confirm/route.ts"() {
     "use strict";
     init_store();
@@ -6696,11 +6757,11 @@ var init_route50 = __esm({
 });
 
 // app/api/production-allocations/[id]/move/route.ts
-var route_exports51 = {};
-__export(route_exports51, {
-  PATCH: () => PATCH8
+var route_exports52 = {};
+__export(route_exports52, {
+  PATCH: () => PATCH9
 });
-async function PATCH8(request, context) {
+async function PATCH9(request, context) {
   try {
     const { id } = await context.params;
     const payload = await request.json();
@@ -6710,7 +6771,7 @@ async function PATCH8(request, context) {
     return Response.json({ error: error instanceof Error ? error.message : "No se pudo mover la asignaci\xF3n." }, { status: 400 });
   }
 }
-var init_route51 = __esm({
+var init_route52 = __esm({
   "app/api/production-allocations/[id]/move/route.ts"() {
     "use strict";
     init_store();
@@ -6718,8 +6779,8 @@ var init_route51 = __esm({
 });
 
 // app/api/production-allocations/[id]/result/route.ts
-var route_exports52 = {};
-__export(route_exports52, {
+var route_exports53 = {};
+__export(route_exports53, {
   POST: () => POST27
 });
 async function POST27(request, context) {
@@ -6737,7 +6798,7 @@ async function POST27(request, context) {
     return Response.json({ error: error instanceof Error ? error.message : "No se pudo registrar la producci\xF3n." }, { status: 400 });
   }
 }
-var init_route52 = __esm({
+var init_route53 = __esm({
   "app/api/production-allocations/[id]/result/route.ts"() {
     "use strict";
     init_store();
@@ -6745,12 +6806,12 @@ var init_route52 = __esm({
 });
 
 // app/api/products/[id]/route.ts
-var route_exports53 = {};
-__export(route_exports53, {
+var route_exports54 = {};
+__export(route_exports54, {
   DELETE: () => DELETE7,
-  PATCH: () => PATCH9
+  PATCH: () => PATCH10
 });
-async function PATCH9(request, { params }) {
+async function PATCH10(request, { params }) {
   try {
     const { id } = await params;
     const body = await request.json();
@@ -6781,7 +6842,7 @@ async function DELETE7(_, { params }) {
     return Response.json({ error: error instanceof Error ? error.message : "No se pudo eliminar el producto." }, { status: 409 });
   }
 }
-var init_route53 = __esm({
+var init_route54 = __esm({
   "app/api/products/[id]/route.ts"() {
     "use strict";
     init_store();
@@ -6790,12 +6851,12 @@ var init_route53 = __esm({
 });
 
 // app/api/providers/[id]/route.ts
-var route_exports54 = {};
-__export(route_exports54, {
+var route_exports55 = {};
+__export(route_exports55, {
   DELETE: () => DELETE8,
-  PATCH: () => PATCH10
+  PATCH: () => PATCH11
 });
-async function PATCH10(request, { params }) {
+async function PATCH11(request, { params }) {
   try {
     const { id } = await params;
     const body = await request.json();
@@ -6832,7 +6893,7 @@ async function DELETE8(_, { params }) {
   }
 }
 var validProviderTypes;
-var init_route54 = __esm({
+var init_route55 = __esm({
   "app/api/providers/[id]/route.ts"() {
     "use strict";
     init_store();
@@ -6841,8 +6902,8 @@ var init_route54 = __esm({
 });
 
 // app/api/shipments/[id]/reschedule/route.ts
-var route_exports55 = {};
-__export(route_exports55, {
+var route_exports56 = {};
+__export(route_exports56, {
   POST: () => POST28
 });
 async function POST28(request, context) {
@@ -6856,7 +6917,7 @@ async function POST28(request, context) {
   }
 }
 var reasons;
-var init_route55 = __esm({
+var init_route56 = __esm({
   "app/api/shipments/[id]/reschedule/route.ts"() {
     "use strict";
     init_store();
@@ -6865,11 +6926,11 @@ var init_route55 = __esm({
 });
 
 // app/api/shipments/[id]/route.ts
-var route_exports56 = {};
-__export(route_exports56, {
-  PATCH: () => PATCH11
+var route_exports57 = {};
+__export(route_exports57, {
+  PATCH: () => PATCH12
 });
-async function PATCH11(request, context) {
+async function PATCH12(request, context) {
   const payload = await request.json();
   const lines = Array.isArray(payload.lines) ? payload.lines.map((item) => item).map((item) => ({ orderLineId: String(item.orderLineId ?? ""), plannedQuantity: Number(item.plannedQuantity) })) : [];
   if (typeof payload.plannedDate !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(payload.plannedDate) || !lines.length) return Response.json({ error: "Indique fecha y l\xEDneas v\xE1lidas." }, { status: 400 });
@@ -6880,7 +6941,7 @@ async function PATCH11(request, context) {
     return Response.json({ error: error instanceof Error ? error.message : "No se pudo editar el viaje." }, { status: 400 });
   }
 }
-var init_route56 = __esm({
+var init_route57 = __esm({
   "app/api/shipments/[id]/route.ts"() {
     "use strict";
     init_store();
@@ -6888,8 +6949,8 @@ var init_route56 = __esm({
 });
 
 // app/api/shipments/[id]/transition/route.ts
-var route_exports57 = {};
-__export(route_exports57, {
+var route_exports58 = {};
+__export(route_exports58, {
   POST: () => POST29
 });
 async function POST29(request, context) {
@@ -6911,7 +6972,7 @@ async function POST29(request, context) {
   }
 }
 var statuses2;
-var init_route57 = __esm({
+var init_route58 = __esm({
   "app/api/shipments/[id]/transition/route.ts"() {
     "use strict";
     init_store();
@@ -6921,8 +6982,8 @@ var init_route57 = __esm({
 });
 
 // app/api/stock-production/[id]/route.ts
-var route_exports58 = {};
-__export(route_exports58, {
+var route_exports59 = {};
+__export(route_exports59, {
   DELETE: () => DELETE9
 });
 async function DELETE9(_, context) {
@@ -6933,7 +6994,7 @@ async function DELETE9(_, context) {
     return Response.json({ error: error instanceof Error ? error.message : "No se pudo cancelar la producci\xF3n para stock." }, { status: 400 });
   }
 }
-var init_route58 = __esm({
+var init_route59 = __esm({
   "app/api/stock-production/[id]/route.ts"() {
     "use strict";
     init_store();
@@ -6941,8 +7002,8 @@ var init_route58 = __esm({
 });
 
 // app/api/stock/[productId]/route.ts
-var route_exports59 = {};
-__export(route_exports59, {
+var route_exports60 = {};
+__export(route_exports60, {
   GET: () => GET29
 });
 async function GET29(_, { params }) {
@@ -6953,7 +7014,7 @@ async function GET29(_, { params }) {
     return Response.json({ error: error instanceof Error ? error.message : "No se pudo cargar el producto." }, { status: 500 });
   }
 }
-var init_route59 = __esm({
+var init_route60 = __esm({
   "app/api/stock/[productId]/route.ts"() {
     "use strict";
     init_store();
@@ -6961,8 +7022,8 @@ var init_route59 = __esm({
 });
 
 // app/api/stock/movements/[id]/reverse/route.ts
-var route_exports60 = {};
-__export(route_exports60, {
+var route_exports61 = {};
+__export(route_exports61, {
   POST: () => POST30
 });
 async function POST30(request, { params }) {
@@ -6977,7 +7038,7 @@ async function POST30(request, { params }) {
     return Response.json({ error: error instanceof Error ? error.message : "No se pudo revertir el movimiento." }, { status: 400 });
   }
 }
-var init_route60 = __esm({
+var init_route61 = __esm({
   "app/api/stock/movements/[id]/reverse/route.ts"() {
     "use strict";
     init_store();
@@ -6985,8 +7046,8 @@ var init_route60 = __esm({
 });
 
 // app/api/treatment/batches/[id]/reverse/route.ts
-var route_exports61 = {};
-__export(route_exports61, {
+var route_exports62 = {};
+__export(route_exports62, {
   POST: () => POST31
 });
 async function POST31(request, context) {
@@ -7001,7 +7062,7 @@ async function POST31(request, context) {
     return Response.json({ error: error instanceof Error ? error.message : "No se pudo revertir el lote." }, { status: 400 });
   }
 }
-var init_route61 = __esm({
+var init_route62 = __esm({
   "app/api/treatment/batches/[id]/reverse/route.ts"() {
     "use strict";
     init_store();
@@ -7009,8 +7070,8 @@ var init_route61 = __esm({
 });
 
 // app/api/treatment/batches/[id]/route.ts
-var route_exports62 = {};
-__export(route_exports62, {
+var route_exports63 = {};
+__export(route_exports63, {
   GET: () => GET30
 });
 async function GET30(_request, context) {
@@ -7021,7 +7082,7 @@ async function GET30(_request, context) {
     return Response.json({ error: error instanceof Error ? error.message : "No se pudo cargar el lote." }, { status: 500 });
   }
 }
-var init_route62 = __esm({
+var init_route63 = __esm({
   "app/api/treatment/batches/[id]/route.ts"() {
     "use strict";
     init_store();
@@ -7029,11 +7090,11 @@ var init_route62 = __esm({
 });
 
 // app/api/users/[id]/route.ts
-var route_exports63 = {};
-__export(route_exports63, {
-  PATCH: () => PATCH12
+var route_exports64 = {};
+__export(route_exports64, {
+  PATCH: () => PATCH13
 });
-async function PATCH12(request, context) {
+async function PATCH13(request, context) {
   const actor = accountActor();
   if (!actor) return fail2("Ingres\xE1 con tu usuario para cambiar cuentas.", 403);
   const { id } = await context.params;
@@ -7072,7 +7133,7 @@ async function PATCH12(request, context) {
     return fail2(error instanceof Error ? error.message : "No se pudo guardar el usuario.", 400);
   }
 }
-var init_route63 = __esm({
+var init_route64 = __esm({
   "app/api/users/[id]/route.ts"() {
     "use strict";
     init_access();
@@ -7317,11 +7378,11 @@ function registerAdminTools(server, context) {
   apiTool(server, context, {
     name: "registrar_entrada_stock",
     title: "Registrar una entrada de stock",
-    description: "Suma unidades al stock: producci\xF3n interna, recepci\xF3n de un proveedor o devoluci\xF3n. Eleg\xED si entran como pendientes de HT o listas.",
+    description: "Suma unidades al stock: stock inicial, producci\xF3n interna, recepci\xF3n de un proveedor o devoluci\xF3n. Eleg\xED si entran como pendientes de HT o listas.",
     access: "write",
     input: {
       productoId: identificador("ID del producto."),
-      tipo: z2.enum(["internal_production", "supplier_receipt", "return"]).describe("internal_production = producci\xF3n propia; supplier_receipt = recepci\xF3n de proveedor; return = devoluci\xF3n."),
+      tipo: z2.enum(["initial_stock", "internal_production", "supplier_receipt", "return"]).describe("initial_stock = stock inicial (carga de lo que ya hay); internal_production = producci\xF3n propia; supplier_receipt = recepci\xF3n de proveedor; return = devoluci\xF3n."),
       estado: estadoStock,
       cantidad: z2.number().int().positive(),
       momento: momento("Cu\xE1ndo entr\xF3. Si se omite, ahora.").optional(),
@@ -7928,19 +7989,24 @@ function registerOperationTools(server, context) {
     input: {
       productos: z4.array(z4.object({
         clienteProductoId: identificador("ID de la relaci\xF3n cliente-producto (ver_cliente \u2192 productosParaPedido[].id)."),
-        cantidad: cantidad("Unidades pedidas.")
+        cantidad: cantidad("Unidades pedidas."),
+        llevaHT: z4.enum(["si", "no", "a_definir"]).optional().describe("Si esta l\xEDnea lleva HT. Si no se sabe todav\xEDa, a_definir (se puede cambiar despu\xE9s).")
       })).min(1).describe("L\xEDneas del pedido."),
       fechaPedido: fecha("D\xEDa en que el cliente hizo el pedido."),
       fechaEntrega: fecha("D\xEDa para el que se pide la entrega."),
       notas: z4.string().optional().describe("Notas internas del pedido."),
       notaFechaEntrega: z4.string().optional().describe("Aclaraci\xF3n sobre la fecha de entrega (por ejemplo, \xABantes del feriado\xBB)."),
-      requiereHT: z4.boolean().optional().describe("Marcar si el pedido requiere HT adem\xE1s del armado.")
+      requiereHT: z4.boolean().optional().describe("Atajo: marca con HT todas las l\xEDneas que no digan llevaHT.")
     },
     request: (args) => ({
       method: "POST",
       path: "/api/orders",
       body: clean({
-        lines: args.productos.map((line) => ({ clientProductId: line.clienteProductoId, quantity: line.cantidad })),
+        lines: args.productos.map((line) => ({
+          clientProductId: line.clienteProductoId,
+          quantity: line.cantidad,
+          requiresTreatment: line.llevaHT === "si" ? true : line.llevaHT === "no" ? false : line.llevaHT === "a_definir" ? null : args.requiereHT ? true : null
+        })),
         orderDate: args.fechaPedido,
         plannedDate: args.fechaEntrega,
         notes: args.notas,
@@ -8646,8 +8712,8 @@ var init_server = __esm({
 });
 
 // app/mcp/route.ts
-var route_exports64 = {};
-__export(route_exports64, {
+var route_exports65 = {};
+__export(route_exports65, {
   DELETE: () => DELETE10,
   GET: () => GET31,
   OPTIONS: () => OPTIONS,
@@ -8697,7 +8763,7 @@ async function OPTIONS() {
   return new Response(null, { status: 204, headers: corsHeaders });
 }
 var runtime, dynamic, corsHeaders;
-var init_route64 = __esm({
+var init_route65 = __esm({
   "app/mcp/route.ts"() {
     "use strict";
     init_access();
@@ -8715,8 +8781,8 @@ var init_route64 = __esm({
 });
 
 // app/oauth/authorize/route.ts
-var route_exports65 = {};
-__export(route_exports65, {
+var route_exports66 = {};
+__export(route_exports66, {
   GET: () => GET32,
   OPTIONS: () => OPTIONS2,
   POST: () => POST33
@@ -8775,7 +8841,7 @@ async function OPTIONS2() {
   return new Response(null, { status: 204, headers: oauthCors });
 }
 var page, escape, hidden;
-var init_route65 = __esm({
+var init_route66 = __esm({
   "app/oauth/authorize/route.ts"() {
     "use strict";
     init_access();
@@ -8803,8 +8869,8 @@ button{width:100%;min-height:48px;margin-top:16px;border:0;border-radius:8px;bac
 });
 
 // app/oauth/token/route.ts
-var route_exports66 = {};
-__export(route_exports66, {
+var route_exports67 = {};
+__export(route_exports67, {
   OPTIONS: () => OPTIONS3,
   POST: () => POST34
 });
@@ -8834,7 +8900,7 @@ async function POST34(request) {
 async function OPTIONS3() {
   return new Response(null, { status: 204, headers: oauthCors });
 }
-var init_route66 = __esm({
+var init_route67 = __esm({
   "app/oauth/token/route.ts"() {
     "use strict";
     init_core();
@@ -8842,8 +8908,8 @@ var init_route66 = __esm({
 });
 
 // app/oauth/register/route.ts
-var route_exports67 = {};
-__export(route_exports67, {
+var route_exports68 = {};
+__export(route_exports68, {
   OPTIONS: () => OPTIONS4,
   POST: () => POST35
 });
@@ -8866,7 +8932,7 @@ async function POST35(request) {
 async function OPTIONS4() {
   return new Response(null, { status: 204, headers: oauthCors });
 }
-var init_route67 = __esm({
+var init_route68 = __esm({
   "app/oauth/register/route.ts"() {
     "use strict";
     init_core();
@@ -8874,8 +8940,8 @@ var init_route67 = __esm({
 });
 
 // app/oauth/well-known-authorization-server/route.ts
-var route_exports68 = {};
-__export(route_exports68, {
+var route_exports69 = {};
+__export(route_exports69, {
   GET: () => GET33,
   OPTIONS: () => OPTIONS5
 });
@@ -8897,7 +8963,7 @@ async function GET33(request) {
 async function OPTIONS5() {
   return new Response(null, { status: 204, headers: oauthCors });
 }
-var init_route68 = __esm({
+var init_route69 = __esm({
   "app/oauth/well-known-authorization-server/route.ts"() {
     "use strict";
     init_core();
@@ -8905,8 +8971,8 @@ var init_route68 = __esm({
 });
 
 // app/oauth/well-known-protected-resource/route.ts
-var route_exports69 = {};
-__export(route_exports69, {
+var route_exports70 = {};
+__export(route_exports70, {
   GET: () => GET34,
   OPTIONS: () => OPTIONS6
 });
@@ -8918,7 +8984,7 @@ async function GET34(request) {
 async function OPTIONS6() {
   return new Response(null, { status: 204, headers: oauthCors });
 }
-var init_route69 = __esm({
+var init_route70 = __esm({
   "app/oauth/well-known-protected-resource/route.ts"() {
     "use strict";
     init_core();
@@ -8972,34 +9038,35 @@ var init_route_map = __esm({
       { pattern: new RegExp("^/api/clients/([^/]+)/sites$"), keys: ["clientId"], load: () => Promise.resolve().then(() => (init_route39(), route_exports39)) },
       { pattern: new RegExp("^/api/logistics/routes/([^/]+)$"), keys: ["id"], load: () => Promise.resolve().then(() => (init_route40(), route_exports40)) },
       { pattern: new RegExp("^/api/order-lines/([^/]+)/production-allocations$"), keys: ["id"], load: () => Promise.resolve().then(() => (init_route41(), route_exports41)) },
-      { pattern: new RegExp("^/api/orders/([^/]+)/drying$"), keys: ["id"], load: () => Promise.resolve().then(() => (init_route42(), route_exports42)) },
-      { pattern: new RegExp("^/api/orders/([^/]+)/history$"), keys: ["id"], load: () => Promise.resolve().then(() => (init_route43(), route_exports43)) },
-      { pattern: new RegExp("^/api/orders/([^/]+)/production-plan$"), keys: ["id"], load: () => Promise.resolve().then(() => (init_route44(), route_exports44)) },
-      { pattern: new RegExp("^/api/orders/([^/]+)$"), keys: ["id"], load: () => Promise.resolve().then(() => (init_route45(), route_exports45)) },
-      { pattern: new RegExp("^/api/orders/([^/]+)/shipments$"), keys: ["id"], load: () => Promise.resolve().then(() => (init_route46(), route_exports46)) },
-      { pattern: new RegExp("^/api/orders/([^/]+)/transport$"), keys: ["id"], load: () => Promise.resolve().then(() => (init_route47(), route_exports47)) },
-      { pattern: new RegExp("^/api/orders/([^/]+)/updates$"), keys: ["id"], load: () => Promise.resolve().then(() => (init_route48(), route_exports48)) },
-      { pattern: new RegExp("^/api/production-allocations/([^/]+)/complete$"), keys: ["id"], load: () => Promise.resolve().then(() => (init_route49(), route_exports49)) },
-      { pattern: new RegExp("^/api/production-allocations/([^/]+)/confirm$"), keys: ["id"], load: () => Promise.resolve().then(() => (init_route50(), route_exports50)) },
-      { pattern: new RegExp("^/api/production-allocations/([^/]+)/move$"), keys: ["id"], load: () => Promise.resolve().then(() => (init_route51(), route_exports51)) },
-      { pattern: new RegExp("^/api/production-allocations/([^/]+)/result$"), keys: ["id"], load: () => Promise.resolve().then(() => (init_route52(), route_exports52)) },
-      { pattern: new RegExp("^/api/products/([^/]+)$"), keys: ["id"], load: () => Promise.resolve().then(() => (init_route53(), route_exports53)) },
-      { pattern: new RegExp("^/api/providers/([^/]+)$"), keys: ["id"], load: () => Promise.resolve().then(() => (init_route54(), route_exports54)) },
-      { pattern: new RegExp("^/api/shipments/([^/]+)/reschedule$"), keys: ["id"], load: () => Promise.resolve().then(() => (init_route55(), route_exports55)) },
-      { pattern: new RegExp("^/api/shipments/([^/]+)$"), keys: ["id"], load: () => Promise.resolve().then(() => (init_route56(), route_exports56)) },
-      { pattern: new RegExp("^/api/shipments/([^/]+)/transition$"), keys: ["id"], load: () => Promise.resolve().then(() => (init_route57(), route_exports57)) },
-      { pattern: new RegExp("^/api/stock-production/([^/]+)$"), keys: ["id"], load: () => Promise.resolve().then(() => (init_route58(), route_exports58)) },
-      { pattern: new RegExp("^/api/stock/([^/]+)$"), keys: ["productId"], load: () => Promise.resolve().then(() => (init_route59(), route_exports59)) },
-      { pattern: new RegExp("^/api/stock/movements/([^/]+)/reverse$"), keys: ["id"], load: () => Promise.resolve().then(() => (init_route60(), route_exports60)) },
-      { pattern: new RegExp("^/api/treatment/batches/([^/]+)/reverse$"), keys: ["id"], load: () => Promise.resolve().then(() => (init_route61(), route_exports61)) },
-      { pattern: new RegExp("^/api/treatment/batches/([^/]+)$"), keys: ["id"], load: () => Promise.resolve().then(() => (init_route62(), route_exports62)) },
-      { pattern: new RegExp("^/api/users/([^/]+)$"), keys: ["id"], load: () => Promise.resolve().then(() => (init_route63(), route_exports63)) },
-      { pattern: /^\/mcp$/, keys: [], load: () => Promise.resolve().then(() => (init_route64(), route_exports64)) },
-      { pattern: /^\/oauth\/authorize$/, keys: [], load: () => Promise.resolve().then(() => (init_route65(), route_exports65)) },
-      { pattern: /^\/oauth\/token$/, keys: [], load: () => Promise.resolve().then(() => (init_route66(), route_exports66)) },
-      { pattern: /^\/oauth\/register$/, keys: [], load: () => Promise.resolve().then(() => (init_route67(), route_exports67)) },
-      { pattern: /^\/\.well-known\/(oauth-authorization-server|openid-configuration)(\/.*)?$/, keys: [], load: () => Promise.resolve().then(() => (init_route68(), route_exports68)) },
-      { pattern: /^\/\.well-known\/oauth-protected-resource(\/.*)?$/, keys: [], load: () => Promise.resolve().then(() => (init_route69(), route_exports69)) }
+      { pattern: new RegExp("^/api/order-lines/([^/]+)$"), keys: ["id"], load: () => Promise.resolve().then(() => (init_route42(), route_exports42)) },
+      { pattern: new RegExp("^/api/orders/([^/]+)/drying$"), keys: ["id"], load: () => Promise.resolve().then(() => (init_route43(), route_exports43)) },
+      { pattern: new RegExp("^/api/orders/([^/]+)/history$"), keys: ["id"], load: () => Promise.resolve().then(() => (init_route44(), route_exports44)) },
+      { pattern: new RegExp("^/api/orders/([^/]+)/production-plan$"), keys: ["id"], load: () => Promise.resolve().then(() => (init_route45(), route_exports45)) },
+      { pattern: new RegExp("^/api/orders/([^/]+)$"), keys: ["id"], load: () => Promise.resolve().then(() => (init_route46(), route_exports46)) },
+      { pattern: new RegExp("^/api/orders/([^/]+)/shipments$"), keys: ["id"], load: () => Promise.resolve().then(() => (init_route47(), route_exports47)) },
+      { pattern: new RegExp("^/api/orders/([^/]+)/transport$"), keys: ["id"], load: () => Promise.resolve().then(() => (init_route48(), route_exports48)) },
+      { pattern: new RegExp("^/api/orders/([^/]+)/updates$"), keys: ["id"], load: () => Promise.resolve().then(() => (init_route49(), route_exports49)) },
+      { pattern: new RegExp("^/api/production-allocations/([^/]+)/complete$"), keys: ["id"], load: () => Promise.resolve().then(() => (init_route50(), route_exports50)) },
+      { pattern: new RegExp("^/api/production-allocations/([^/]+)/confirm$"), keys: ["id"], load: () => Promise.resolve().then(() => (init_route51(), route_exports51)) },
+      { pattern: new RegExp("^/api/production-allocations/([^/]+)/move$"), keys: ["id"], load: () => Promise.resolve().then(() => (init_route52(), route_exports52)) },
+      { pattern: new RegExp("^/api/production-allocations/([^/]+)/result$"), keys: ["id"], load: () => Promise.resolve().then(() => (init_route53(), route_exports53)) },
+      { pattern: new RegExp("^/api/products/([^/]+)$"), keys: ["id"], load: () => Promise.resolve().then(() => (init_route54(), route_exports54)) },
+      { pattern: new RegExp("^/api/providers/([^/]+)$"), keys: ["id"], load: () => Promise.resolve().then(() => (init_route55(), route_exports55)) },
+      { pattern: new RegExp("^/api/shipments/([^/]+)/reschedule$"), keys: ["id"], load: () => Promise.resolve().then(() => (init_route56(), route_exports56)) },
+      { pattern: new RegExp("^/api/shipments/([^/]+)$"), keys: ["id"], load: () => Promise.resolve().then(() => (init_route57(), route_exports57)) },
+      { pattern: new RegExp("^/api/shipments/([^/]+)/transition$"), keys: ["id"], load: () => Promise.resolve().then(() => (init_route58(), route_exports58)) },
+      { pattern: new RegExp("^/api/stock-production/([^/]+)$"), keys: ["id"], load: () => Promise.resolve().then(() => (init_route59(), route_exports59)) },
+      { pattern: new RegExp("^/api/stock/([^/]+)$"), keys: ["productId"], load: () => Promise.resolve().then(() => (init_route60(), route_exports60)) },
+      { pattern: new RegExp("^/api/stock/movements/([^/]+)/reverse$"), keys: ["id"], load: () => Promise.resolve().then(() => (init_route61(), route_exports61)) },
+      { pattern: new RegExp("^/api/treatment/batches/([^/]+)/reverse$"), keys: ["id"], load: () => Promise.resolve().then(() => (init_route62(), route_exports62)) },
+      { pattern: new RegExp("^/api/treatment/batches/([^/]+)$"), keys: ["id"], load: () => Promise.resolve().then(() => (init_route63(), route_exports63)) },
+      { pattern: new RegExp("^/api/users/([^/]+)$"), keys: ["id"], load: () => Promise.resolve().then(() => (init_route64(), route_exports64)) },
+      { pattern: /^\/mcp$/, keys: [], load: () => Promise.resolve().then(() => (init_route65(), route_exports65)) },
+      { pattern: /^\/oauth\/authorize$/, keys: [], load: () => Promise.resolve().then(() => (init_route66(), route_exports66)) },
+      { pattern: /^\/oauth\/token$/, keys: [], load: () => Promise.resolve().then(() => (init_route67(), route_exports67)) },
+      { pattern: /^\/oauth\/register$/, keys: [], load: () => Promise.resolve().then(() => (init_route68(), route_exports68)) },
+      { pattern: /^\/\.well-known\/(oauth-authorization-server|openid-configuration)(\/.*)?$/, keys: [], load: () => Promise.resolve().then(() => (init_route69(), route_exports69)) },
+      { pattern: /^\/\.well-known\/oauth-protected-resource(\/.*)?$/, keys: [], load: () => Promise.resolve().then(() => (init_route70(), route_exports70)) }
     ];
   }
 });

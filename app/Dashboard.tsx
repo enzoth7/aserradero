@@ -30,7 +30,7 @@ import { findArea } from "./navigation";
 import { useSession } from "./components/SessionGate";
 import { levelFor, pageArea } from "./permissions";
 import { useNavigate } from "./navigation-client";
-import { LOGO_LEVEL, MEASURE_LEVEL, TREATMENT_LEVEL, defaultProductLevels, hasClassification, kindNames, levelValue, productHeatTreatmentLabel, type ProductLevel } from "./classification";
+import { LOGO_LEVEL, MEASURE_LEVEL, TREATMENT_LEVEL, defaultProductLevels, hasClassification, kindNames, levelValue, type ProductLevel } from "./classification";
 import { classifyPallet, type PalletClass } from "./logistics";
 import { ProductDraftFields, draftFromProduct, draftPayload, validateDraft, type ProductDraft } from "./components/ProductFields";
 import { AsyncButton, ConfirmDialog, EmptyState, FieldError, LoadingState, ModalShell, RowDeleteButton, StatusBadge, WeekNavigator } from "./components/ui";
@@ -45,6 +45,7 @@ import {
   isOrderOverdue,
   orderOperationalStatusLabels,
   type OperationOrder,
+  type OrderLine,
   type OrderOperationalStatus,
   type OrderChange,
   type OrderUpdateKind,
@@ -825,14 +826,30 @@ type TrackingUpdate = {
   note?: string;
 };
 
-function OrderTrackingPanel({ products, levels, logisticsClasses, order, refreshKey, onAdd, onCancel, onDelete, onClose, onPlanProduction, onAssignTransport, onPlanDrying }: {products: Product[]; levels: ProductLevel[]; logisticsClasses: Record<string, PalletClass> | null;  order?: OperationOrder; refreshKey: number; onAdd: (order: OperationOrder) => void; onCancel: (id: string) => Promise<boolean>; onDelete: (order: OperationOrder) => void; onClose: () => void; onPlanProduction: (order: OperationOrder) => void; onAssignTransport: (order: OperationOrder) => void; onPlanDrying?: (order: OperationOrder) => void }) {
+function OrderTrackingPanel({ products, levels, logisticsClasses, order, refreshKey, canEdit = false, onOrderChange, onAdd, onCancel, onDelete, onClose, onPlanProduction, onAssignTransport, onPlanDrying }: {products: Product[]; levels: ProductLevel[]; logisticsClasses: Record<string, PalletClass> | null;  order?: OperationOrder; refreshKey: number; canEdit?: boolean; onOrderChange?: (order: OperationOrder) => void; onAdd: (order: OperationOrder) => void; onCancel: (id: string) => Promise<boolean>; onDelete: (order: OperationOrder) => void; onClose: () => void; onPlanProduction: (order: OperationOrder) => void; onAssignTransport: (order: OperationOrder) => void; onPlanDrying?: (order: OperationOrder) => void }) {
   const [history, setHistory] = useState<OrderChange[]>([]);
   const [loading, setLoading] = useState(true);
   const [tab, setTab] = useState<"summary" | "order" | "production" | "shipments" | "history">("summary");
   const [runShipmentIds, setRunShipmentIds] = useState<Set<string>>(() => new Set());
   const [confirmCancel, setConfirmCancel] = useState(false);
+  const [heatSaving, setHeatSaving] = useState("");
+  const [heatError, setHeatError] = useState("");
   const panelRef = useRef<HTMLElement>(null);
   const orderId = order?.id;
+  // Lleva HT se define por línea y se puede cambiar hasta que sale el viaje.
+  const saveLineHeat = async (line: OrderLine, value: LineHeat) => {
+    setHeatSaving(line.id); setHeatError("");
+    try {
+      const response = await fetch(`/api/order-lines/${encodeURIComponent(line.id)}`, { method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ requiresTreatment: lineHeatValue(value) }) });
+      const payload = await response.json().catch(() => ({})) as { order?: OperationOrder; error?: string };
+      if (!response.ok || !payload.order) throw new Error(payload.error || "No se pudo guardar.");
+      onOrderChange?.(payload.order);
+    } catch (error) { setHeatError(error instanceof Error ? error.message : "No se pudo guardar."); }
+    finally { setHeatSaving(""); }
+  };
+  const heatCell = (line: OrderLine) => canEdit && onOrderChange
+    ? <select className={`line-heat-select ${lineHeatOf(line)}`} value={lineHeatOf(line)} disabled={heatSaving === line.id} aria-label={`¿${line.product} lleva HT?`} onChange={(event) => void saveLineHeat(line, event.target.value as LineHeat)}>{lineHeatOptions.map((option) => <option key={option.value} value={option.value}>{option.label}</option>)}</select>
+    : <span className={`line-heat-badge ${lineHeatOf(line)}`}>{lineHeatOptions.find((option) => option.value === lineHeatOf(line))?.label}</span>;
 
   useEffect(() => {
     if (!orderId) return;
@@ -866,7 +883,7 @@ function OrderTrackingPanel({ products, levels, logisticsClasses, order, refresh
   const pendingProduction = Math.max(order.requested - Math.max(producedPhysical, order.delivered), 0);
   const visibleShipments = (order.shipments ?? []).filter((shipment) => runShipmentIds.has(String(shipment.id)) || !(shipment.status === "planned" && shipment.events.length === 1 && shipment.events[0]?.responsible === "Sistema"));
 
-  const detailColumns = levels.filter((level) => level.id === MEASURE_LEVEL || level.id === TREATMENT_LEVEL || level.id === LOGO_LEVEL
+  const detailColumns = levels.filter((level) => level.id !== TREATMENT_LEVEL).filter((level) => level.id === MEASURE_LEVEL || level.id === LOGO_LEVEL
     || order.lines.some((line) => { const product = products.find((item) => item.id === line.productId); return product ? levelValue(product, level.id) : false; }));
   const sizeLabel = (product: Product) => {
     const classification = classifyPallet(product, logisticsClasses?.[product.id]);
@@ -907,19 +924,20 @@ function OrderTrackingPanel({ products, levels, logisticsClasses, order, refresh
       </>}
       {tab === "order" && <>
       <section className="od-lines-section" aria-labelledby="order-lines-title">
-        <header className="od-section-head"><h3 id="order-lines-title">Productos del pedido</h3></header>
+        <header className="od-section-head"><h3 id="order-lines-title">Productos del pedido</h3>{heatError && <small className="field-error" role="alert">{heatError}</small>}</header>
         <div className="od-lines-wrap"><table className="od-lines-table od-product-details" data-column-filters="off">
-          <thead><tr><th scope="col">Código</th><th scope="col">Tipo</th>{detailColumns.flatMap((level) => [<th scope="col" key={level.id}>{level.label}</th>, ...(level.id === MEASURE_LEVEL ? [<th scope="col" key={`${level.id}-size`}>Tamaño</th>] : [])])}<th scope="col" className="num">Palets</th></tr></thead>
+          <thead><tr><th scope="col">Código</th><th scope="col">Tipo</th>{detailColumns.flatMap((level) => [<th scope="col" key={level.id}>{level.label}</th>, ...(level.id === MEASURE_LEVEL ? [<th scope="col" key={`${level.id}-size`}>Tamaño</th>] : [])])}<th scope="col">Lleva HT</th><th scope="col" className="num">Palets</th></tr></thead>
           <tbody>{order.lines.map((line) => {
             const product = products.find((item) => item.id === line.productId);
             return <tr key={line.id}>
               <td><strong className="product-code">{product?.code ?? "—"}</strong></td>
               <td>{product ? productTypeLabel(product.kind) : withoutPalletWord(line.product)}</td>
               {detailColumns.flatMap((level) => [<td key={level.id}>{product ? levelValue(product, level.id) || "—" : "—"}</td>, ...(level.id === MEASURE_LEVEL ? [<td key={`${level.id}-size`}>{product ? sizeLabel(product) : "—"}</td>] : [])])}
+              <td>{heatCell(line)}</td>
               <td className="num">{number.format(line.quantity)}</td>
             </tr>;
           })}</tbody>
-          <tfoot><tr><th scope="row" colSpan={2 + detailColumns.length + detailColumns.filter((level) => level.id === MEASURE_LEVEL).length}>Total</th><td className="num">{number.format(order.requested)}</td></tr></tfoot>
+          <tfoot><tr><th scope="row" colSpan={3 + detailColumns.length + detailColumns.filter((level) => level.id === MEASURE_LEVEL).length}>Total</th><td className="num">{number.format(order.requested)}</td></tr></tfoot>
         </table></div>
       </section>
       </>}
@@ -946,6 +964,7 @@ function OrderTrackingPanel({ products, levels, logisticsClasses, order, refresh
             <th scope="col">Total palets</th>
             <th scope="col">Producido</th>
             <th scope="col">Pendiente de producir</th>
+            <th scope="col">Lleva HT</th>
             <th scope="col">HT realizado</th>
             <th scope="col">Listo para entregar</th>
             <th scope="col">Fechas</th>
@@ -959,7 +978,7 @@ function OrderTrackingPanel({ products, levels, logisticsClasses, order, refresh
             const assignedToClient = allocations.reduce((sum, allocation) => sum + (allocation.status === "completed" && allocation.resultDestination !== "stock" ? Math.max(allocation.actualQuantity ?? 0, 0) : 0), 0) + fromStock;
             const delivered = (order.shipments ?? []).flatMap((shipment) => shipment.lines).filter((entry) => entry.orderLineId === line.id).reduce((sum, entry) => sum + entry.deliveredQuantity, 0);
             const pending = Math.max(line.quantity - Math.max(produced, delivered), 0);
-            const requiresHT = productHeatTreatmentLabel(line.product) === "Con HT" || Boolean(line.requiresTreatment);
+            const requiresHT = line.requiresTreatment === true;
             const ready = Math.min(
               Math.max(line.quantity - delivered, 0),
               requiresHT
@@ -972,6 +991,7 @@ function OrderTrackingPanel({ products, levels, logisticsClasses, order, refresh
               <td className="numeric-cell">{number.format(line.quantity)}</td>
               <td className="numeric-cell">{number.format(produced)}</td>
               <td className="numeric-cell">{number.format(pending)}</td>
+              <td>{heatCell(line)}</td>
               <td className="numeric-cell">{requiresHT ? number.format(line.treatedQuantity ?? 0) : "—"}</td>
               <td className="numeric-cell">{number.format(ready)}</td>
               <td>{dates.length ? <div className="production-table-dates">{dates.map((date) => <span key={date}>{formatOrderDate(date)}</span>)}</div> : "—"}</td>
@@ -1202,7 +1222,14 @@ function CapacityHint({ date, source, providerId, operations, quantity, transpor
   return <div className={`capacity-hint ${overload ? "danger" : "ok"}`}><strong>Capacidad: {number.format(capacity)}</strong><strong>Utilizada: {number.format(used)}</strong><strong>Restante: {number.format(Math.max(remaining, 0))}</strong>{overload && <p><AlertTriangle size={16} />Supera el límite por {number.format(quantity - remaining)} palets. Se puede guardar igualmente.</p>}</div>;
 }
 
-function AddOrderModal({ clientOptions, products, initialDeliveryDate, onClose, onCreated }: { clientOptions: ClientSummary[]; products: Product[]; initialDeliveryDate?: string; onClose: () => void; onCreated: (order: OperationOrder) => void }) {
+/** Lleva HT de una línea de pedido: sí, no o a definir (se decide después). */
+type LineHeat = "si" | "no" | "definir";
+const lineHeatOptions: Array<{ value: LineHeat; label: string }> = [{ value: "definir", label: "A definir" }, { value: "si", label: "Sí" }, { value: "no", label: "No" }];
+const heatFromHabitual = (habitual?: string): LineHeat => habitual?.startsWith("Con HT") ? "si" : habitual === "Sin HT" ? "no" : "definir";
+const lineHeatValue = (value: LineHeat) => value === "si" ? true : value === "no" ? false : null;
+const lineHeatOf = (line: Pick<OrderLine, "requiresTreatment">): LineHeat => line.requiresTreatment === true ? "si" : line.requiresTreatment === false ? "no" : "definir";
+
+function AddOrderModal({ clientOptions, initialDeliveryDate, onClose, onCreated }: { clientOptions: ClientSummary[]; products: Product[]; initialDeliveryDate?: string; onClose: () => void; onCreated: (order: OperationOrder) => void }) {
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
   const [clientId, setClientId] = useState("");
@@ -1210,6 +1237,7 @@ function AddOrderModal({ clientOptions, products, initialDeliveryDate, onClose, 
   const [loadingProducts, setLoadingProducts] = useState(false);
   const [production, setProduction] = useState<Record<string, number>>({});
   const [fromStock, setFromStock] = useState<Record<string, number>>({});
+  const [heat, setHeat] = useState<Record<string, LineHeat>>({});
   const [stockRows, setStockRows] = useState<StockSummaryRow[]>([]);
   const [sites, setSites] = useState<ClientSite[]>([]);
   const [siteId, setSiteId] = useState("");
@@ -1226,20 +1254,22 @@ function AddOrderModal({ clientOptions, products, initialDeliveryDate, onClose, 
       .then(setStockRows).catch(() => undefined);
     return () => controller.abort();
   }, []);
-  const stockFor = (productId?: string) => {
+  // Lleva HT de cada línea: lo elige quien carga el pedido; si no, se sugiere el tratamiento habitual del catálogo.
+  const heatFor = (product: ClientProductOption): LineHeat => heat[String(product.id)] ?? heatFromHabitual(product.habitualTreatment);
+  /** Stock libre para la línea: con HT puede salir lo que ya está Con HT y lo Sin HT (va al secadero); sin HT, solo Sin HT. */
+  const stockFor = (productId: string | undefined, lineHeat: LineHeat) => {
     const row = stockRows.find((item) => item.product.id === productId);
-    if (!row) return { withoutHT: 0, withHT: 0, available: 0, treated: false };
-    const treated = row.product.requiresTreatment !== false;
+    if (!row) return { withoutHT: 0, withHT: 0, available: 0 };
     const pendingFree = Math.max(row.pending - Math.max(row.reserved - Math.max(row.ready - row.available, 0), 0), 0);
-    return treated ? { withoutHT: pendingFree, withHT: row.available, available: pendingFree + row.available, treated }
-      : { withoutHT: row.available, withHT: 0, available: row.available, treated };
+    return lineHeat === "si" ? { withoutHT: pendingFree, withHT: row.available, available: pendingFree + row.available }
+      : { withoutHT: pendingFree, withHT: 0, available: pendingFree };
   };
   // Total pedido = lo que sale de stock (nunca más que el disponible) + lo que se produce.
-  const stockTaken = (product: ClientProductOption) => Math.min(fromStock[String(product.id)] ?? 0, stockFor(product.productId).available);
+  const stockTaken = (product: ClientProductOption) => Math.min(fromStock[String(product.id)] ?? 0, stockFor(product.productId, heatFor(product)).available);
   const lineTotal = (product: ClientProductOption) => stockTaken(product) + (production[String(product.id)] ?? 0);
   const selectedLines = clientProducts.filter((product) => lineTotal(product) > 0);
   const quantity = selectedLines.reduce((sum, product) => sum + lineTotal(product), 0);
-  const needsTreatment = selectedLines.some((item) => item.treatmentRequired || products.find((product) => product.id === item.productId)?.requiresTreatment);
+  const needsTreatment = selectedLines.some((item) => heatFor(item) === "si");
 
   useEffect(() => {
     if (!clientId) return;
@@ -1271,7 +1301,7 @@ function AddOrderModal({ clientOptions, products, initialDeliveryDate, onClose, 
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({
-        lines: selectedLines.map((product) => ({ clientProductId: product.id, quantity: lineTotal(product), fromStock: stockTaken(product) || undefined })),
+        lines: selectedLines.map((product) => ({ clientProductId: product.id, quantity: lineTotal(product), fromStock: stockTaken(product) || undefined, requiresTreatment: lineHeatValue(heatFor(product)) })),
         orderDate: form.get("orderDate"),
         plannedDate: deliveryDate,
         deliveryDateNote: form.get("deliveryDateNote"),
@@ -1296,7 +1326,7 @@ function AddOrderModal({ clientOptions, products, initialDeliveryDate, onClose, 
     <ModalShell title="Agregar pedido" description="Producción y transporte se definen después, en sus pestañas." className="add-order-modal order-sheet" onClose={onClose} initialFocusRef={clientInputRef} dirty={dirty && !saving}>
       <form onSubmit={submit} onChange={() => setDirty(true)}>
         <fieldset className="sheet-group"><legend>Cliente</legend>
-          <label>Cliente<select ref={clientInputRef} required value={clientId} onChange={(event) => { setClientId(event.target.value); setClientProducts([]); setProduction({}); setFromStock({}); setSites([]); setSiteId(""); setLoadingProducts(true); setError(""); }}><option value="" disabled>Seleccionar cliente</option>{clientOptions.map((client) => <option key={client.id} value={client.id}>{client.name}</option>)}</select></label>
+          <label>Cliente<select ref={clientInputRef} required value={clientId} onChange={(event) => { setClientId(event.target.value); setClientProducts([]); setProduction({}); setFromStock({}); setHeat({}); setSites([]); setSiteId(""); setLoadingProducts(true); setError(""); }}><option value="" disabled>Seleccionar cliente</option>{clientOptions.map((client) => <option key={client.id} value={client.id}>{client.name}</option>)}</select></label>
           <label>Fecha del pedido<input name="orderDate" type="date" required defaultValue={today} /></label>
         </fieldset>
         <fieldset className="sheet-group field-wide order-products"><legend>Productos habilitados {clientId && !loadingProducts ? <small>{clientProducts.length} {clientProducts.length === 1 ? "producto" : "productos"}</small> : null}</legend>
@@ -1304,13 +1334,14 @@ function AddOrderModal({ clientOptions, products, initialDeliveryDate, onClose, 
           {clientId && loadingProducts && <LoadingState label="Cargando productos" rows={2} />}
           {clientId && !loadingProducts && clientProducts.length === 0 && <p className="sheet-placeholder">Este cliente no tiene productos habilitados. <a href={`/clientes/${encodeURIComponent(clientId)}`}>Agregar productos al cliente</a></p>}
           {clientProducts.map((product) => {
-            const id = String(product.id); const stock = stockFor(product.productId);
+            const id = String(product.id); const lineHeat = heatFor(product); const stock = stockFor(product.productId, lineHeat);
             const taken = stockTaken(product); const made = production[id] ?? 0; const value = taken + made;
-            const toHT = stock.treated ? Math.max(taken - stock.withHT, 0) : 0;
-            const destination = !taken ? "" : stock.treated && toHT > 0 ? toHT === taken ? "Lo de stock va al secadero" : `De stock: ${number.format(taken - toHT)} a logística y ${number.format(toHT)} al secadero` : "Lo de stock va directo a logística";
-            return <div key={id} className={`order-product-row ${value > 0 ? "selected" : ""}`}>
-              <span><strong>{product.label}</strong><small>Código {product.code || "—"}{product.treatmentRequired && !productHeatTreatmentLabel(product.label) ? " / Con HT" : ""}</small>
-                <small className="order-product-stock">Stock disponible: <b>{number.format(stock.available)}</b></small></span>
+            const toHT = lineHeat === "si" ? Math.max(taken - stock.withHT, 0) : 0;
+            const destination = !taken ? "" : toHT > 0 ? toHT === taken ? "Lo de stock va al secadero" : `De stock: ${number.format(taken - toHT)} a logística y ${number.format(toHT)} al secadero` : lineHeat === "si" ? "Lo de stock ya tiene HT: va directo a logística" : "Lo de stock sale Sin HT, directo a logística";
+            return <div key={id} className={`order-product-row with-heat ${value > 0 ? "selected" : ""}`}>
+              <span><strong>{product.label}</strong><small>Código {product.code || "—"}{product.habitualTreatment ? ` · Habitual: ${product.habitualTreatment}` : ""}</small>
+                <small className="order-product-stock">Stock disponible: <b>{number.format(stock.available)}</b>{lineHeat === "si" ? ` (${number.format(stock.withHT)} Con HT)` : " Sin HT"}</small></span>
+              <label className="order-product-qty order-product-heat">Lleva HT<select value={lineHeat} aria-label={`¿${product.label} lleva HT?`} onChange={(event) => setHeat((current) => ({ ...current, [id]: event.target.value as LineHeat }))}>{lineHeatOptions.map((option) => <option key={option.value} value={option.value}>{option.label}</option>)}</select></label>
               <label className="order-product-qty">Desde stock<input type="number" min="0" max={stock.available} step="1" inputMode="numeric" aria-label={`Unidades de ${product.label} que salen de stock, hasta ${number.format(stock.available)}`} value={taken || ""} placeholder="0" disabled={stock.available <= 0} onChange={(event) => setFromStock((current) => ({ ...current, [id]: Math.min(Math.max(Math.floor(Number(event.target.value) || 0), 0), stock.available) }))} /></label>
               <label className="order-product-qty">Producción<input type="number" min="0" step="1" inputMode="numeric" aria-label={`Unidades de ${product.label} a producir`} value={made || ""} placeholder="0" onChange={(event) => setProduction((current) => ({ ...current, [id]: Math.max(Math.floor(Number(event.target.value) || 0), 0) }))} /></label>
               <label className="order-product-qty order-product-total">Total pedido<output aria-label={`Total pedido de ${product.label}`}>{number.format(value)}</output></label>
@@ -1892,7 +1923,7 @@ export default function Dashboard({ initialData, initialSection = "inicio", init
             </div>
           </section>
 
-          <div className={`order-detail-slot ${selectedOrder ? "open" : ""}`} aria-hidden={!selectedOrder}>{selectedOrder && <OrderTrackingPanel key={selectedOrder.id} products={productRows} levels={levels} logisticsClasses={logisticsClasses} order={selectedOrder} refreshKey={trackingRevision} onAdd={setUpdatingOrder} onCancel={cancelOrder} onDelete={requestOrderDelete} onClose={() => setSelectedId("")} onPlanProduction={openProductionPlan} onAssignTransport={(order) => navigate(`/viajes?pedido=${encodeURIComponent(order.id)}`)} onPlanDrying={orderNeedsDrying(selectedOrder, productsRequiringTreatment) ? setDryingOrder : undefined} />}</div>
+          <div className={`order-detail-slot ${selectedOrder ? "open" : ""}`} aria-hidden={!selectedOrder}>{selectedOrder && <OrderTrackingPanel key={selectedOrder.id} products={productRows} levels={levels} logisticsClasses={logisticsClasses} order={selectedOrder} refreshKey={trackingRevision} canEdit={canCreateOrders} onOrderChange={(next) => { replaceOrder(next); setTrackingRevision((current) => current + 1); }} onAdd={setUpdatingOrder} onCancel={cancelOrder} onDelete={requestOrderDelete} onClose={() => setSelectedId("")} onPlanProduction={openProductionPlan} onAssignTransport={(order) => navigate(`/viajes?pedido=${encodeURIComponent(order.id)}`)} onPlanDrying={orderNeedsDrying(selectedOrder, productsRequiringTreatment) ? setDryingOrder : undefined} />}</div>
         </div>
         : section === "plan" ? <><PlanView orders={activeOrders} onEdit={setEditingPlanOrder} />{updateError && <p className="plan-error" role="alert">{updateError}</p>}</>
         : section === "calendario" ? <OperationsCalendarView key={calendarRevision} onOpen={openOrder} onAdd={(date) => { setAddOrderDate(date); setShowAddOrder(true); }} onChanged={refreshOrder} />

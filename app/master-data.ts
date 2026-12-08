@@ -1,4 +1,4 @@
-import { buildProductName, canonicalProductName, hasClassification, productHeatTreatmentLabel, treatmentOf } from "./classification";
+import { buildProductName, canonicalProductName, hasClassification } from "./classification";
 import type { Client, Product } from "./data";
 
 export type ClientProductAsset = {
@@ -58,6 +58,8 @@ export type ClientProductOption = {
   code: string;
   clientAddress?: string;
   treatmentRequired: boolean;
+  /** Tratamiento habitual del catálogo («Con HT» / «Sin HT»), solo para sugerir el de la línea. */
+  habitualTreatment?: string;
 };
 
 export const allowedAssetTypes = ["image/jpeg", "image/png", "image/webp", "application/pdf"] as const;
@@ -71,7 +73,5 @@ export function productLabel(product: Product, operationalName?: string) {
   if (!operationalName?.trim() && hasClassification(product)) return canonicalProductName(product.stockName?.trim() || buildProductName(product));
   const name = operationalName?.trim();
   if (name) return canonicalProductName(name);
-  const base = product.stockName?.trim() || [product.kind, product.measure ?? "Sin medida"].join(" / ");
-  const treatment = productHeatTreatmentLabel(base) ? "" : treatmentOf(product);
-  return canonicalProductName([base, treatment].filter(Boolean).join(" / "));
+  return canonicalProductName(product.stockName?.trim() || [product.kind, product.measure ?? "Sin medida"].join(" / "));
 }

@@ -25,7 +25,7 @@ test("desglosa los saldos por pedido sin atribuir unidades libres o ya despachad
   const product = { id: "pallet", requiresTreatment: true };
   const order = {
     id: "pedido-a", reference: "Pedido A", client: "Cliente A", requested: 20, delivered: 0,
-    lines: [{ id: "linea-a", productId: product.id, quantity: 20, treatedQuantity: 7, readyReservedQuantity: 2,
+    lines: [{ id: "linea-a", productId: product.id, quantity: 20, requiresTreatment: true, treatedQuantity: 7, readyReservedQuantity: 2,
       productionAllocations: [{ status: "completed", actualQuantity: 11 }, { status: "completed", actualQuantity: 6, resultDestination: "stock" }] }],
     shipments: [{ status: "dispatched", lines: [{ orderLineId: "linea-a", plannedQuantity: 4, deliveredQuantity: 0 }] }],
   };
@@ -36,6 +36,14 @@ test("desglosa los saldos por pedido sin atribuir unidades libres o ya despachad
   assert.equal(stockQuantityBreakdown(row, "reserved").unidentified, 1);
   assert.deepEqual(stockQuantityBreakdown(row, "available"), { entries: [], unassigned: 8, unidentified: 0, exceedsBalance: false });
   assert.equal(stockQuantityBreakdown({ ...row, pending: 2, reserved: 6 }, "pending").exceedsBalance, true);
+});
+
+test("una línea que no lleva HT (o a definir) queda toda en Sin HT", () => {
+  for (const requiresTreatment of [false, null]) {
+    const order = { id: "pedido-b", reference: "Pedido B", client: "Cliente B", requested: 10, delivered: 0,
+      lines: [{ id: "linea-b", productId: "pallet", quantity: 10, requiresTreatment, productionAllocations: [{ status: "completed", actualQuantity: 6 }] }], shipments: [] };
+    assert.deepEqual(orderStockReservations([order]).get("pallet"), { pending: 6, ready: 0, orders: [{ orderId: "pedido-b", reference: "Pedido B", client: "Cliente B", pending: 6, ready: 0 }] });
+  }
 });
 
 test("la migración deriva balances y reservas", async () => {

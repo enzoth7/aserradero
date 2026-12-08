@@ -41,6 +41,7 @@ export const routes = [
   { pattern: new RegExp("^/api/clients/([^/]+)/sites$"), keys: ["clientId"], load: () => import("../app/api/clients/[clientId]/sites/route") },
   { pattern: new RegExp("^/api/logistics/routes/([^/]+)$"), keys: ["id"], load: () => import("../app/api/logistics/routes/[id]/route") },
   { pattern: new RegExp("^/api/order-lines/([^/]+)/production-allocations$"), keys: ["id"], load: () => import("../app/api/order-lines/[id]/production-allocations/route") },
+  { pattern: new RegExp("^/api/order-lines/([^/]+)$"), keys: ["id"], load: () => import("../app/api/order-lines/[id]/route") },
   { pattern: new RegExp("^/api/orders/([^/]+)/drying$"), keys: ["id"], load: () => import("../app/api/orders/[id]/drying/route") },
   { pattern: new RegExp("^/api/orders/([^/]+)/history$"), keys: ["id"], load: () => import("../app/api/orders/[id]/history/route") },
   { pattern: new RegExp("^/api/orders/([^/]+)/production-plan$"), keys: ["id"], load: () => import("../app/api/orders/[id]/production-plan/route") },

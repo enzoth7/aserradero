@@ -22,6 +22,7 @@ const rules: Rule[] = [
   rule("POST", "orders/:id/transport", "Asignó el transporte", "order"),
   rule("POST", "orders/:id/updates", (body) => updates[String(body.kind)] ?? "Registró una novedad", "order"),
   rule("PUT", "order-lines/:id/production-allocations", "Cambió el reparto de producción"),
+  rule("PATCH", "order-lines/:id", "Definió si la línea lleva HT"),
   rule("POST", "production-allocations/:id/complete", "Completó una producción"),
   rule("POST", "production-allocations/:id/confirm", "Confirmó una producción"),
   rule("PATCH", "production-allocations/:id/move", "Movió una producción de día"),

@@ -250,6 +250,7 @@ function TransitionModal({ shipment, onClose, onSaved }: { shipment: CalendarShi
       <span className="shipment-transition-state"><small>Cambio de estado</small><strong>{shipmentLabels[shipment.status]} <span aria-hidden="true">→</span> {shipmentLabels[status]}</strong></span>
     </div>
     
+    {status !== "delivered" && shipment.treatmentSummary?.includes("HT a definir") && <p className="ht-undefined-warning" role="alert"><strong>Falta definir si lleva HT</strong> en alguna línea de este pedido. Definilo en el pedido (pestaña Pedido). Si sale igual, se descuenta del stock Sin HT.</p>}
     {status === "delivered" && <fieldset className="order-dialog-section delivered-lines"><legend>Cantidad aceptada por producto</legend>{shipment.lines.map((line) => <label key={line.id}><span><strong>{line.product}</strong><small>{number.format(line.plannedQuantity)} planificados</small></span><input aria-label={`Cantidad aceptada de ${line.product}`} name={`delivered-${line.id}`} type="number" min="0" max={line.plannedQuantity} defaultValue={line.plannedQuantity} required /></label>)}</fieldset>}
     <FieldError id="transition-error">{error}</FieldError>
     <div className="modal-actions"><button type="button" className="secondary-button" onClick={onClose}>Cancelar</button><AsyncButton type="submit" className="primary-button" loading={saving}>{submitLabel}</AsyncButton></div>

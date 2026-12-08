@@ -5,9 +5,10 @@ import { buildCapacitySnapshot } from "../app/capacity.ts";
 import { canProduceProductKind } from "../app/production-resource-applicability.ts";
 import { canonicalProductName, productHeatTreatmentLabel } from "../app/classification.ts";
 
-test("los nombres históricos distinguen Con HT de Sin HT", () => {
-  assert.equal(canonicalProductName("Pallet / Sin marcado"), "Pallet / Sin HT");
-  assert.equal(canonicalProductName("Pallet / Marcado"), "Pallet / Con HT");
+test("el HT no forma parte del nombre del producto, aunque venga en nombres históricos", () => {
+  assert.equal(canonicalProductName("Pallet / Sin marcado"), "Pallet");
+  assert.equal(canonicalProductName("Pallet / Marcado"), "Pallet");
+  assert.equal(canonicalProductName("Pallet · 120 x 100 · Con HT"), "Pallet · 120 x 100");
   assert.equal(productHeatTreatmentLabel("Pallet / Sin marcado"), "Sin HT");
   assert.equal(productHeatTreatmentLabel("Pallet / Con HT"), "Con HT");
   assert.equal(productHeatTreatmentLabel("Pallet sin dato de tratamiento"), "");

@@ -65,6 +65,7 @@ const writeAreas: Array<[RegExp, PermissionArea]> = [
   [/^\/api\/orders\/[^/]+\/drying$/, "secadero"],
   [/^\/api\/orders(\/|$)/, "pedidos"],
   [/^\/api\/order-lines\/[^/]+\/production-allocations$/, "produccion"],
+  [/^\/api\/order-lines\/[^/]+$/, "pedidos"],
   [/^\/api\/(products|product-levels|clients|client-products|client-sites|client-product-assets|providers)(\/|$)/, "productos"],
   [/^\/api\/capacity\/(transport|trip-adjustments)$/, "logistica"],
   [/^\/api\/(capacity|production-allocations|stock-production)(\/|$)/, "produccion"],
