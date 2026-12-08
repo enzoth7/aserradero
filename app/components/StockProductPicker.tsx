@@ -2,7 +2,7 @@
 
 import { Check, Info, Plus, Search, X } from "lucide-react";
 import { useCallback, useState } from "react";
-import type { ProductLevel } from "../classification";
+import { TREATMENT_LEVEL, type ProductLevel } from "../classification";
 import type { Product } from "../data";
 import { productLabel } from "../master-data";
 
@@ -22,11 +22,12 @@ const matchesWords = (text: string, words: string[]) => words.every((word) => te
 
 const kindFilterLabels: Record<string, string> = { Pallet: "Pallet", Bin: "Bin", Piso: "Parrilla" };
 
-/** Variante: todo lo que describe al producto después de tipo, medida y modelo (taco, corte, terminación, HT…). */
+/** Variante: todo lo que describe al producto después de tipo, medida y modelo (taco, corte, terminación…). El tratamiento habitual no: el HT no es parte del producto. */
 function productVariant(product: Product, levels: ProductLevel[]) {
   const attributes = product.attributes ?? {};
-  const ordered = levels.map((level) => level.id).filter((id) => id !== "medida" && id !== "modelo");
-  const rest = Object.keys(attributes).filter((id) => id !== "medida" && id !== "modelo" && !ordered.includes(id));
+  const skip = (id: string) => id === "medida" || id === "modelo" || id === TREATMENT_LEVEL;
+  const ordered = levels.map((level) => level.id).filter((id) => !skip(id));
+  const rest = Object.keys(attributes).filter((id) => !skip(id) && !ordered.includes(id));
   return [...ordered, ...rest].map((id) => attributes[id]?.trim()).filter(Boolean).join(" · ") || "Estándar";
 }
 
